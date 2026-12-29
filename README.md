@@ -1,0 +1,65 @@
+# monknux-harden
+
+Rule-by-rule hardening report for [Monknux OS](https://monknux.monkey.eng.br). It checks a server against rules from the French ANSSI BP-028 guide and the Ubuntu 24.04 STIG, and shows which ones the server meets, which ones it does not, and which ones we left out, with the reason.
+
+> **Status:** `0.1` is in development and has not been released. It only reports: it never changes the server. Applying and undoing settings is planned for `0.2`.
+
+This is not a certification, and it does not claim STIG or ANSSI compliance. There is no STIG for Debian, so the Ubuntu 24.04 one is used as a reference.
+
+## Use
+
+```bash
+sudo /usr/libexec/monknux/monknux-harden report
+```
+
+`monknuxctl harden` will run the same program once Monknux OS `0.5.0` is out.
+
+| Option | Effect |
+|---|---|
+| `--all` | Shows every detail and all 275 rules |
+| `--source anssi` or `--source stig` | Uses the rules of one guide only |
+| `--json` | Prints the report as JSON ([schema](schemas/v1/monknux-harden-report.schema.json)) |
+
+It also runs without `sudo`, but then some checks appear as "Not checked".
+
+| Exit status | Meaning |
+|---|---|
+| `0` | No rule failed. Some may not have been checked |
+| `1` | Error |
+| `2` | Wrong usage |
+| `3` | At least one rule failed |
+
+## Results
+
+| Result | Meaning |
+|---|---|
+| Pass | The server meets the rule |
+| Fail | The server does not meet the rule |
+| For you to review | Depends on how you use the server. The report shows what it found, when there is a check for it |
+| Not checked | The check could not run, or the rule belongs to a level planned for a later version |
+| Alternative | Monknux OS handles it in a different way |
+| Not applicable | About something the server does not have |
+| Not adopted | Left out on purpose |
+
+Version `0.1` checks the 57 rules of the Basic level. The Reinforced and Maximum levels come later.
+
+## Limits
+
+- SSH settings are the global ones. `Match` blocks are not evaluated.
+- Container storage and network filesystems are not searched.
+- Someone who already controls the server as root can change what the report shows.
+
+## Development
+
+```bash
+cargo test
+packaging/build-deb.sh amd64        # or arm64; the package goes to dist/
+docker run --rm -v "$PWD:/src:ro" debian:trixie-slim bash -c '/src/packaging/test-deb.sh /src/dist/*_amd64.deb'
+tests/test-image.sh IMAGE.qcow2 dist/monknux-harden_0.1.0_amd64.deb   # needs KVM
+```
+
+The rules and decisions are in [data/rules.json](data/rules.json), and the checks are in [src/checks.rs](src/checks.rs).
+
+## License
+
+[MIT](LICENSE). The rule titles have their own terms: see [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

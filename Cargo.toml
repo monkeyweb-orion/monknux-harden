@@ -1,0 +1,24 @@
+[package]
+name = "monknux-harden"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Rule-by-rule hardening report for Monknux OS, based on ANSSI BP-028 and the Ubuntu 24.04 STIG"
+authors = ["Fernando Rodrigues <fernando@monkey.eng.br>"]
+license = "MIT"
+repository = "https://github.com/monkeyweb-orion/monknux-harden"
+homepage = "https://monknux.monkey.eng.br"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

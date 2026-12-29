@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://monknux.monkey.eng.br/schemas/v1/monknux-harden-report.schema.json",
+  "title": "monknux-harden report --json (v1)",
+  "description": "Output of `monknux-harden report --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "version",
+    "hostname",
+    "running_as_root",
+    "notice",
+    "guides",
+    "summary",
+    "checks",
+    "rules"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "version": {
+      "type": "string"
+    },
+    "hostname": {
+      "type": "string"
+    },
+    "running_as_root": {
+      "type": "boolean"
+    },
+    "notice": {
+      "type": "string"
+    },
+    "guides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "name",
+          "version"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "anssi",
+              "stig"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "summary": {
+      "description": "Number of guide rules with each result.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fail",
+        "pass",
+        "review",
+        "not_checked",
+        "alternative",
+        "not_applicable",
+        "not_adopted"
+      ],
+      "properties": {
+        "fail": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pass": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "review": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_checked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "alternative": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_applicable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_adopted": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "status",
+          "expected",
+          "found",
+          "items",
+          "rules"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "fail",
+              "info",
+              "not-applicable",
+              "not-checked"
+            ]
+          },
+          "expected": {
+            "type": "string"
+          },
+          "found": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "source",
+          "guide_level",
+          "title",
+          "decision",
+          "result",
+          "note",
+          "checks"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "anssi",
+              "stig"
+            ]
+          },
+          "guide_level": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "basic",
+              "reinforced",
+              "maximum",
+              "report",
+              "alternative",
+              "not-applicable",
+              "not-adopted"
+            ]
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "fail",
+              "pass",
+              "review",
+              "not-checked",
+              "alternative",
+              "not-applicable",
+              "not-adopted"
+            ]
+          },
+          "note": {
+            "type": "string"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

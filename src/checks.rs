@@ -1,0 +1,988 @@
+//! What is verified on the server. Each check has a stable ID and names the guide rules it covers.
+
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, Metadata};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::host::Host;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    Pass,
+    Fail,
+    /// Information for the administrator, neither good nor bad by itself.
+    Info,
+    NotApplicable,
+    /// The check could not run, so nothing is claimed.
+    NotChecked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub status: Status,
+    pub found: String,
+    /// Files, accounts, or settings behind the result.
+    pub items: Vec<String>,
+}
+
+type Found = Result<Outcome, String>;
+
+pub struct Check {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub expected: &'static str,
+    pub refs: &'static [&'static str],
+    pub needs_root: bool,
+    run: fn(&Host) -> Found,
+}
+
+impl Check {
+    pub fn run(&self, host: &Host) -> Outcome {
+        if self.needs_root && !host.is_root {
+            return outcome(Status::NotChecked, "requires root");
+        }
+        (self.run)(host).unwrap_or_else(|e| outcome(Status::NotChecked, e))
+    }
+}
+
+fn outcome(status: Status, found: impl Into<String>) -> Outcome {
+    Outcome {
+        status,
+        found: found.into(),
+        items: Vec::new(),
+    }
+}
+
+fn pass_if(ok: bool, found: impl Into<String>) -> Found {
+    Ok(outcome(if ok { Status::Pass } else { Status::Fail }, found))
+}
+
+/// Passes when nothing was found.
+fn none_of(items: Vec<String>) -> Found {
+    let found = match items.len() {
+        0 => "none found".to_string(),
+        n => format!("{n} found"),
+    };
+    Ok(Outcome {
+        items: items.clone(),
+        ..pass_if(items.is_empty(), found)?
+    })
+}
+
+/// Same as `none_of`, when the number of verified entries is known.
+fn none_of_total(items: Vec<String>, total: usize) -> Found {
+    let found = match items.len() {
+        0 => format!("{total} checked"),
+        n => format!("{n} of {total}"),
+    };
+    Ok(Outcome {
+        items: items.clone(),
+        ..pass_if(items.is_empty(), found)?
+    })
+}
+
+fn info(found: impl Into<String>, items: Vec<String>) -> Found {
+    Ok(Outcome {
+        items,
+        ..outcome(Status::Info, found)
+    })
+}
+
+macro_rules! check {
+    ($id:literal, $title:literal, $expected:literal, [$($rule:literal),+], $run:expr) => {
+        Check { id: $id, title: $title, expected: $expected, refs: &[$($rule),+], needs_root: false, run: $run }
+    };
+    (root $id:literal, $title:literal, $expected:literal, [$($rule:literal),+], $run:expr) => {
+        Check { id: $id, title: $title, expected: $expected, refs: &[$($rule),+], needs_root: true, run: $run }
+    };
+}
+
+#[rustfmt::skip]
+pub const CHECKS: &[Check] = &[
+    // Kernel
+    check!("MNX-KRN-001", "ptrace is restricted", "kernel.yama.ptrace_scope >= 1", ["R11"],
+        |h| sysctl(h, "kernel/yama/ptrace_scope", |v| v >= 1)),
+    check!("MNX-KRN-002", "Kernel log is restricted", "kernel.dmesg_restrict = 1", ["UBTU-24-600140"],
+        |h| sysctl(h, "kernel/dmesg_restrict", |v| v == 1)),
+    check!("MNX-KRN-003", "TCP syncookies are on", "net.ipv4.tcp_syncookies = 1", ["UBTU-24-600190"],
+        |h| sysctl(h, "net/ipv4/tcp_syncookies", |v| v == 1)),
+    check!("MNX-KRN-004", "Address space is randomized", "kernel.randomize_va_space = 2", ["UBTU-24-700310"],
+        |h| sysctl(h, "kernel/randomize_va_space", |v| v == 2)),
+    check!("MNX-KRN-005", "Memory can be marked non-executable", "processor support for NX", ["UBTU-24-700300"],
+        |h| non_executable_memory(&h.read("/proc/cpuinfo")?, std::env::consts::ARCH)),
+    check!("MNX-KRN-006", "Secure Boot", "reported only", ["R1", "R2", "R3"], secure_boot),
+
+    // Mandatory access control
+    check!("MNX-MAC-001", "AppArmor is installed and enabled", "apparmor installed, active in the kernel, service enabled",
+        ["R37", "R45", "UBTU-24-100500", "UBTU-24-100510"], apparmor_enabled),
+    check!(root "MNX-MAC-002", "AppArmor profiles are enforced", "at least one profile enforced, none in complain mode",
+        ["R45"], |h| apparmor_profiles(&h.read("/sys/kernel/security/apparmor/profiles")?)),
+
+    // Packages and updates
+    check!("MNX-PKG-001", "NTP daemon is absent", "ntp and ntpsec not installed", ["UBTU-24-100020"],
+        |h| none_of(h.installed(&["ntp", "ntpsec"])?)),
+    check!("MNX-PKG-002", "Telnet is absent", "no telnet package installed", ["UBTU-24-100030"],
+        |h| none_of(h.installed(&["telnet", "telnetd", "telnetd-ssl", "inetutils-telnet", "inetutils-telnetd"])?)),
+    check!("MNX-PKG-003", "rsh server is absent", "no rsh server installed", ["UBTU-24-100040"],
+        |h| none_of(h.installed(&["rsh-server", "rsh-redone-server"])?)),
+    check!("MNX-PKG-004", "APT only accepts signed repositories", "no option or repository that skips signatures",
+        ["R59", "UBTU-24-300001"], apt_signatures),
+    check!("MNX-PKG-005", "Packages come from known repositories", "Debian, Monknux, and Docker repositories only",
+        ["R59"], |h| apt_origins(&apt_targets(h)?)),
+    check!("MNX-PKG-006", "Security updates are automatic", "unattended-upgrades installed and enabled", ["R61"], automatic_updates),
+    check!("MNX-PKG-007", "The Debian release is supported", "Debian 13, until 2030-06-30", ["UBTU-24-700400"],
+        |h| supported_release(&h.read("/etc/os-release")?, now())),
+    check!("MNX-PKG-008", "NFS server", "reported only", ["UBTU-24-100050"],
+        |h| {
+            let found = h.installed(&["nfs-kernel-server"])?;
+            info(if found.is_empty() { "not installed" } else { "installed: confirm that it is needed" }, found)
+        }),
+
+    // SSH
+    check!("MNX-SSH-001", "OpenSSH is installed and enabled", "openssh-server installed, service or socket enabled",
+        ["UBTU-24-100800", "UBTU-24-100810"], ssh_enabled),
+    check!(root "MNX-SSH-002", "X11 forwarding is off", "X11Forwarding no", ["UBTU-24-300022"],
+        |h| sshd(h, &[("X11Forwarding", "no")])),
+    check!(root "MNX-SSH-003", "X11 proxy only listens locally", "X11UseLocalhost yes", ["UBTU-24-300023"],
+        |h| sshd(h, &[("X11UseLocalhost", "yes")])),
+    check!(root "MNX-SSH-004", "SSH has no unattended login", "PermitEmptyPasswords no, PermitUserEnvironment no",
+        ["UBTU-24-300031"], |h| sshd(h, &[("PermitEmptyPasswords", "no"), ("PermitUserEnvironment", "no")])),
+
+    // Accounts and passwords
+    check!(root "MNX-ACC-001", "No account has a blank password", "no empty password field", ["UBTU-24-300027"],
+        |h| none_of(blank_passwords(&h.read("/etc/passwd")?, &h.read("/etc/shadow")?))),
+    check!(root "MNX-ACC-002", "Stored passwords use a strong hash", "yescrypt or SHA-512", ["R68", "UBTU-24-400220"],
+        |h| none_of(weak_hashes(&h.read("/etc/shadow")?))),
+    check!("MNX-ACC-003", "New passwords use yescrypt", "yescrypt in /etc/pam.d/common-password", ["R68", "UBTU-24-400220"],
+        |h| {
+            let ok = pam_uses(&h.read("/etc/pam.d/common-password")?, "pam_unix.so", Some("yescrypt"));
+            pass_if(ok, if ok { "yescrypt" } else { "another format" })
+        }),
+    check!("MNX-ACC-004", "System accounts have no login shell", "no login shell below UID 1000, except root", ["UBTU-24-101100"],
+        |h| none_of(system_logins(h)?)),
+    check!("MNX-ACC-005", "Each account has its own temporary folder", "pam_namespace or pam_tmpdir enabled", ["R55"], private_tmp),
+    check!("MNX-ACC-006", "Repeated user IDs", "reported only", ["UBTU-24-400000"], repeated_uids),
+    check!("MNX-ACC-007", "PAM accepts blank passwords", "reported only", ["UBTU-24-300028"],
+        |h| {
+            let nullok = pam_uses(&h.read("/etc/pam.d/common-auth")?, "pam_unix.so", Some("nullok"));
+            info(if nullok { "nullok is set in common-auth" } else { "nullok is not set" }, vec![])
+        }),
+
+    // sudo
+    check!(root "MNX-SUD-001", "sudo asks for the password again", "no NOPASSWD, !authenticate, or unlimited timeout",
+        ["UBTU-24-300021"], |h| none_of(sudo_without_password(h.sudoers()?))),
+    check!(root "MNX-SUD-002", "Who can use sudo", "reported only",
+        ["R33", "R40", "UBTU-24-300019", "UBTU-24-300020", "UBTU-24-600130"], sudo_rules),
+
+    // Files
+    check!(root "MNX-FIL-001", "Sensitive files are protected", "restricted owner, group, and mode", ["R50", "R68"], sensitive_files),
+    check!(root "MNX-FIL-002", "Every file has a known owner", "no file with an unknown user or group", ["R53"],
+        |h| scanned(h, |s| &s.unowned)),
+    check!(root "MNX-FIL-003", "Shared folders have the sticky bit", "sticky bit on world-writable folders",
+        ["R54", "UBTU-24-600150"], |h| scanned(h, |s| &s.open_dirs_without_sticky)),
+    check!(root "MNX-FIL-004", "Shared folders belong to root", "root owns world-writable folders", ["R54"],
+        |h| scanned(h, |s| &s.open_dirs_not_root)),
+    check!(root "MNX-FIL-005", "No file is writable by everyone", "no world-writable file", ["R54"],
+        |h| scanned(h, |s| &s.open_files)),
+    check!(root "MNX-FIL-006", "setuid and setgid programs are known", "all installed by a Debian package", ["R56"],
+        |h| scanned(h, |s| &s.unknown_setid)),
+    check!("MNX-FIL-007", "Commands are not writable by others", "mode 0755 or stricter", ["R50", "UBTU-24-300011"],
+        |h| tree(h, COMMANDS, is_file, writable_by_others)),
+    check!("MNX-FIL-008", "Commands belong to root", "owner root or a system account", ["R50", "UBTU-24-300012"],
+        |h| tree(h, COMMANDS, is_file, |m| m.uid() >= 1000)),
+    check!("MNX-FIL-009", "Commands belong to a system group", "group root or a system group", ["R50", "UBTU-24-300013"],
+        |h| tree(h, COMMANDS, is_file, |m| m.gid() >= 1000)),
+    check!("MNX-FIL-010", "Command folders are not writable by others", "mode 0755 or stricter", ["R50", "UBTU-24-901260"],
+        |h| tree(h, COMMANDS, is_dir, writable_by_others)),
+    check!("MNX-FIL-011", "Command folders belong to root", "owner root", ["R50", "UBTU-24-901270"],
+        |h| tree(h, COMMANDS, is_dir, |m| m.uid() != 0)),
+    check!("MNX-FIL-012", "Command folders belong to the root group", "group root", ["R50", "UBTU-24-901280"],
+        |h| tree(h, COMMANDS, is_dir, |m| m.gid() != 0)),
+    check!("MNX-FIL-013", "Libraries are not writable by others", "mode 0755 or stricter", ["UBTU-24-300006"],
+        |h| tree(h, LIBRARIES, is_library, writable_by_others)),
+    check!("MNX-FIL-014", "Libraries belong to root", "owner root", ["UBTU-24-300007"],
+        |h| tree(h, LIBRARIES, is_library, |m| m.uid() != 0)),
+    check!("MNX-FIL-015", "Libraries belong to a system group", "group root or a system group", ["UBTU-24-300009"],
+        |h| tree(h, LIBRARIES, is_library, |m| m.gid() >= 1000)),
+    check!("MNX-FIL-016", "Library folders belong to root", "owner root", ["UBTU-24-300008"],
+        |h| tree(h, LIBRARIES, is_dir, |m| m.uid() != 0)),
+    check!("MNX-FIL-017", "Library folders belong to the root group", "group root", ["UBTU-24-300010"],
+        |h| tree(h, LIBRARIES, is_dir, |m| m.gid() != 0)),
+
+    // Logs
+    check!(root "MNX-LOG-001", "Log files are private", "mode 0640 or stricter in /var/log", ["UBTU-24-700010"],
+        |h| tree(h, &["/var/log"], is_private_log, |m| m.mode() & 0o137 != 0)),
+    check!(root "MNX-LOG-002", "Journal folders and files are private", "folders 2750, files 0640, or stricter", ["UBTU-24-700020"],
+        |h| tree(h, JOURNAL, |_, _| true, |m| m.mode() & if m.is_dir() { 0o027 } else { 0o137 } != 0)),
+    check!("MNX-LOG-003", "journalctl is restricted", "mode 0740 or stricter", ["UBTU-24-700030"],
+        |h| one(h, "/usr/bin/journalctl", |m| m.mode() & 0o037 == 0)),
+    check!("MNX-LOG-004", "journalctl belongs to root", "owner root", ["UBTU-24-700040"],
+        |h| one(h, "/usr/bin/journalctl", |m| m.uid() == 0)),
+    check!("MNX-LOG-005", "journalctl belongs to the root group", "group root", ["UBTU-24-700050"],
+        |h| one(h, "/usr/bin/journalctl", |m| m.gid() == 0)),
+    check!(root "MNX-LOG-006", "Journal folders belong to systemd-journal", "group systemd-journal", ["UBTU-24-700060"],
+        |h| { let gid = journal_gid(h)?; tree(h, JOURNAL, is_dir, |m| m.gid() != gid) }),
+    check!(root "MNX-LOG-007", "Journal files belong to systemd-journal", "group systemd-journal", ["UBTU-24-700070"],
+        |h| { let gid = journal_gid(h)?; tree(h, JOURNAL, is_file, |m| m.gid() != gid) }),
+    check!(root "MNX-LOG-008", "Journal folders belong to root", "owner root", ["UBTU-24-700080"],
+        |h| tree(h, JOURNAL, is_dir, |m| m.uid() != 0)),
+    check!(root "MNX-LOG-009", "Journal files belong to root", "owner root", ["UBTU-24-700090"],
+        |h| tree(h, JOURNAL, is_file, |m| m.uid() != 0)),
+    check!("MNX-LOG-010", "/var/log belongs to root", "owner root", ["UBTU-24-700110"],
+        |h| one(h, "/var/log", |m| m.uid() == 0)),
+    check!("MNX-LOG-011", "/var/log is not writable by others", "mode 0755 or stricter", ["UBTU-24-700120"],
+        |h| one(h, "/var/log", |m| !writable_by_others(m))),
+    check!("MNX-LOG-012", "Logs are kept on disk", "reported only", ["R71"],
+        |h| info(if h.path("/var/log/journal").is_dir() { "the journal is kept on disk" } else { "the journal is lost on restart" }, vec![])),
+
+    // Clock, mail, and disk
+    check!("MNX-SYS-001", "The clock uses UTC", "time zone UTC or GMT", ["UBTU-24-901220"], utc_clock),
+    check!("MNX-SYS-002", "The mail service only listens locally", "port 25 closed to the network", ["R74"], local_mail),
+    check!("MNX-SYS-003", "Mail for system accounts is forwarded", "root alias in /etc/aliases, if there is a mail service",
+        ["R75"], mail_alias),
+    check!("MNX-SYS-004", "Disk encryption", "reported only", ["UBTU-24-600090"], disk_encryption),
+    check!("MNX-SYS-005", "Separate partitions", "reported only", ["R28"], partitions),
+    check!("MNX-SYS-006", "Network ports in use", "reported only", ["R62", "R80"], open_ports),
+];
+
+const COMMANDS: &[&str] = &["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"];
+const LIBRARIES: &[&str] = &["/usr/lib", "/usr/lib64"];
+const JOURNAL: &[&str] = &["/run/log/journal", "/var/log/journal"];
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+// Kernel
+
+fn sysctl(host: &Host, key: &str, ok: fn(i64) -> bool) -> Found {
+    let text = host.read(&format!("/proc/sys/{key}"))?;
+    let value = text.trim();
+    let number = value
+        .parse()
+        .map_err(|_| format!("unexpected value: {value}"))?;
+    pass_if(ok(number), format!("{} = {value}", key.replace('/', ".")))
+}
+
+fn non_executable_memory(cpuinfo: &str, arch: &str) -> Found {
+    if arch == "aarch64" {
+        return pass_if(true, "always available on ARM64");
+    }
+    let nx = cpuinfo
+        .lines()
+        .find(|l| l.starts_with("flags"))
+        .is_some_and(|l| l.split_whitespace().any(|flag| flag == "nx"));
+    pass_if(
+        nx,
+        if nx {
+            "supported"
+        } else {
+            "the processor does not report it"
+        },
+    )
+}
+
+fn secure_boot(host: &Host) -> Found {
+    let vars = host.path("/sys/firmware/efi/efivars");
+    if !vars.is_dir() {
+        return info("not started in UEFI mode", vec![]);
+    }
+    let file = vars.join("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+    let value = fs::read(file).map_err(|e| format!("cannot read the Secure Boot state: {e}"))?;
+    // Four bytes of attributes come before the value
+    info(
+        if value.get(4) == Some(&1) {
+            "on"
+        } else {
+            "off"
+        },
+        vec![],
+    )
+}
+
+// AppArmor
+
+fn apparmor_enabled(host: &Host) -> Found {
+    if host.installed(&["apparmor"])?.is_empty() {
+        return pass_if(false, "apparmor is not installed");
+    }
+    let kernel = host
+        .read("/sys/module/apparmor/parameters/enabled")
+        .is_ok_and(|v| v.trim() == "Y");
+    if !kernel {
+        return pass_if(false, "not active in the kernel");
+    }
+    let service = host.systemctl("is-enabled", "apparmor.service")?;
+    pass_if(
+        service == "enabled",
+        format!("active in the kernel, service {service}"),
+    )
+}
+
+fn apparmor_profiles(profiles: &str) -> Found {
+    let in_mode = |mode: &str| -> Vec<String> {
+        let suffix = format!(" ({mode})");
+        profiles
+            .lines()
+            .filter_map(|l| l.strip_suffix(&suffix).map(str::to_string))
+            .collect()
+    };
+    let (enforced, complain) = (in_mode("enforce"), in_mode("complain"));
+    Ok(Outcome {
+        items: complain.clone(),
+        ..outcome(
+            if !enforced.is_empty() && complain.is_empty() {
+                Status::Pass
+            } else {
+                Status::Fail
+            },
+            format!(
+                "{} enforced, {} in complain mode",
+                enforced.len(),
+                complain.len()
+            ),
+        )
+    })
+}
+
+// Packages and updates
+
+struct AptTarget {
+    origin: String,
+    site: String,
+    trusted: bool,
+}
+
+fn apt_targets(host: &Host) -> Result<Vec<AptTarget>, String> {
+    let out = host.run(
+        "apt-get",
+        &[
+            // Keep APT from writing its cache files: the report must not change the server
+            "-o",
+            "Dir::Cache::pkgcache=",
+            "-o",
+            "Dir::Cache::srcpkgcache=",
+            "indextargets",
+            "--format",
+            "$(ORIGIN)|$(SITE)|$(TRUSTED)",
+            "Created-By: Packages",
+        ],
+    )?;
+    let targets = parse_apt_targets(&out);
+    if targets.is_empty() {
+        return Err("APT has no package lists: run `apt-get update` first".to_string());
+    }
+    Ok(targets)
+}
+
+/// APT leaves the text `$(NAME)` in place when a field has no value.
+fn parse_apt_targets(out: &str) -> Vec<AptTarget> {
+    out.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('|').map(|f| {
+                if f.starts_with("$(") {
+                    String::new()
+                } else {
+                    f.trim().to_string()
+                }
+            });
+            Some(AptTarget {
+                origin: fields.next()?,
+                site: fields.next()?,
+                trusted: fields.next()? == "yes",
+            })
+        })
+        .collect()
+}
+
+fn apt_signatures(host: &Host) -> Found {
+    let mut problems = unsafe_apt_options(&host.run("apt-config", &["dump"])?);
+    for file in apt_source_files(host)? {
+        if skips_signatures(&host.read(&file)?, file.ends_with(".sources")) {
+            problems.push(format!("{file} turns off signature checks"));
+        }
+    }
+    // Lists that APT downloaded without being able to verify them
+    if let Ok(targets) = apt_targets(host) {
+        let unverified: BTreeSet<String> = targets
+            .iter()
+            .filter(|t| !t.trusted)
+            .map(|t| format!("{} has no valid signature", t.site))
+            .collect();
+        problems.extend(unverified);
+    }
+    none_of(problems)
+}
+
+fn apt_source_files(host: &Host) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    if host.path("/etc/apt/sources.list").is_file() {
+        files.push("/etc/apt/sources.list".to_string());
+    }
+    let dir = "/etc/apt/sources.list.d";
+    match fs::read_dir(host.path(dir)) {
+        Ok(entries) => files.extend(
+            entries
+                .flatten()
+                .map(|e| format!("{dir}/{}", e.file_name().to_string_lossy()))
+                .filter(|f| f.ends_with(".list") || f.ends_with(".sources")),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot read {dir}: {e}")),
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// `indextargets` answers "trusted" both for a valid signature and for `trusted=yes`,
+/// so the option has to be read from the source files.
+fn skips_signatures(text: &str, deb822: bool) -> bool {
+    const OPTIONS: &[&str] = &["trusted", "allow-insecure", "allow-weak"];
+    let is_on = |name: &str, value: &str| {
+        OPTIONS.contains(&name.trim().to_ascii_lowercase().as_str())
+            && ["yes", "true", "1", "on"].contains(&value.trim().to_ascii_lowercase().as_str())
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .any(|line| {
+            if deb822 {
+                return line.split_once(':').is_some_and(|(n, v)| is_on(n, v));
+            }
+            let options = line
+                .split_once('[')
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .map_or("", |(options, _)| options);
+            options
+                .split_whitespace()
+                .filter_map(|o| o.split_once('='))
+                .any(|(n, v)| is_on(n, v))
+        })
+}
+
+fn unsafe_apt_options(config: &str) -> Vec<String> {
+    const OPTIONS: &[&str] = &[
+        "APT::Get::AllowUnauthenticated",
+        "Acquire::AllowInsecureRepositories",
+        "Acquire::AllowWeakRepositories",
+        "Acquire::AllowDowngradeToInsecureRepositories",
+    ];
+    config
+        .lines()
+        .filter(|line| {
+            let Some((name, value)) = line.split_once(' ') else {
+                return false;
+            };
+            let value = value.trim_matches(['"', ';']).to_ascii_lowercase();
+            OPTIONS.iter().any(|o| o.eq_ignore_ascii_case(name))
+                && ["1", "true", "yes", "on", "enable", "with"].contains(&value.as_str())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn apt_origins(targets: &[AptTarget]) -> Found {
+    const KNOWN: &[&str] = &["Debian", "Debian Backports", "Monknux", "Docker"];
+    let unknown: BTreeSet<String> = targets
+        .iter()
+        .filter(|t| !KNOWN.contains(&t.origin.as_str()))
+        .map(|t| {
+            let origin = if t.origin.is_empty() {
+                "no origin"
+            } else {
+                &t.origin
+            };
+            format!("{} ({origin})", t.site)
+        })
+        .collect();
+    none_of(unknown.into_iter().collect())
+}
+
+fn automatic_updates(host: &Host) -> Found {
+    if host.installed(&["unattended-upgrades"])?.is_empty() {
+        return pass_if(false, "unattended-upgrades is not installed");
+    }
+    let config = host.run(
+        "apt-config",
+        &[
+            "dump",
+            "--format",
+            "%v%n",
+            "APT::Periodic::Unattended-Upgrade",
+        ],
+    )?;
+    if ["", "0"].contains(&config.trim()) {
+        return pass_if(false, "installed, but turned off in APT");
+    }
+    let timer = host.systemctl("is-enabled", "apt-daily-upgrade.timer")?;
+    pass_if(timer == "enabled", format!("installed, timer {timer}"))
+}
+
+fn supported_release(os_release: &str, now: u64) -> Found {
+    // End of Debian 13 LTS, 2030-06-30, from Debian's distro-info-data
+    const END: u64 = 1_909_094_400;
+    let codename = os_release
+        .lines()
+        .find_map(|l| l.strip_prefix("VERSION_CODENAME="))
+        .unwrap_or("unknown")
+        .trim_matches('"');
+    pass_if(codename == "trixie" && now < END, codename)
+}
+
+// SSH
+
+fn ssh_enabled(host: &Host) -> Found {
+    if host.installed(&["openssh-server"])?.is_empty() {
+        return pass_if(false, "openssh-server is not installed");
+    }
+    let service = host.systemctl("is-enabled", "ssh.service")?;
+    let socket = host.systemctl("is-enabled", "ssh.socket")?;
+    pass_if(
+        service == "enabled" || socket == "enabled",
+        format!("service {service}, socket {socket}"),
+    )
+}
+
+fn sshd(host: &Host, settings: &[(&str, &str)]) -> Found {
+    let mut ok = true;
+    let mut found = Vec::new();
+    for (key, expected) in settings {
+        let value = host.sshd(key)?;
+        ok &= value == *expected;
+        found.push(format!("{key} {value}"));
+    }
+    pass_if(ok, found.join(", "))
+}
+
+// Accounts and passwords
+
+fn blank_passwords(passwd: &str, shadow: &str) -> Vec<String> {
+    passwd
+        .lines()
+        .chain(shadow.lines())
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            (fields.next()?.is_empty() && !name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
+}
+
+fn weak_hashes(shadow: &str) -> Vec<String> {
+    shadow
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            // A leading `!` locks a password that is still stored
+            let hash = fields.next()?.trim_start_matches('!');
+            let locked = hash.is_empty() || hash.starts_with('*');
+            let strong = ["$y$", "$gy$", "$6$"].iter().any(|p| hash.starts_with(p));
+            (!locked && !strong).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Whether an active PAM line loads `module`, with `option` if one is given.
+fn pam_uses(config: &str, module: &str, option: Option<&str>) -> bool {
+    config
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .any(|line| {
+            let mut words = line.split_whitespace();
+            words.any(|w| w == module) && option.is_none_or(|o| words.any(|w| w == o))
+        })
+}
+
+fn system_logins(host: &Host) -> Result<Vec<String>, String> {
+    let no_login = ["nologin", "false", "sync", "shutdown", "halt"];
+    Ok(host
+        .accounts()?
+        .into_iter()
+        .filter(|a| (1..1000).contains(&a.uid))
+        .filter(|a| !no_login.contains(&a.shell.rsplit('/').next().unwrap_or("")))
+        .map(|a| format!("{} ({})", a.name, a.shell))
+        .collect())
+}
+
+fn private_tmp(host: &Host) -> Found {
+    for file in ["common-session", "sshd", "login"] {
+        let Ok(config) = host.read(&format!("/etc/pam.d/{file}")) else {
+            continue;
+        };
+        for module in ["pam_namespace.so", "pam_tmpdir.so"] {
+            if pam_uses(&config, module, None) {
+                return pass_if(true, format!("{module} in /etc/pam.d/{file}"));
+            }
+        }
+    }
+    pass_if(false, "all accounts share /tmp and /var/tmp")
+}
+
+fn repeated_uids(host: &Host) -> Found {
+    let mut by_uid: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for account in host.accounts()? {
+        by_uid.entry(account.uid).or_default().push(account.name);
+    }
+    let items: Vec<String> = by_uid
+        .into_iter()
+        .filter(|(_, names)| names.len() > 1)
+        .map(|(uid, names)| format!("{uid}: {}", names.join(", ")))
+        .collect();
+    info(format!("{} repeated", items.len()), items)
+}
+
+// sudo
+
+fn sudo_without_password(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| {
+            let compact: String = line.split_whitespace().collect();
+            compact.contains("NOPASSWD:")
+                || compact.contains("!authenticate")
+                || compact.contains("timestamp_timeout=-")
+        })
+        .cloned()
+        .collect()
+}
+
+fn sudo_rules(host: &Host) -> Found {
+    let mut items: Vec<String> = host
+        .sudoers()?
+        .iter()
+        .filter(|l| {
+            let first = l.split_whitespace().next().unwrap_or("");
+            !first.starts_with("Defaults") && !first.ends_with("_Alias")
+        })
+        .cloned()
+        .collect();
+    let count = items.len();
+    let group = host.read("/etc/group")?;
+    if let Some(members) = group
+        .lines()
+        .find_map(|l| l.strip_prefix("sudo:")?.rsplit(':').next())
+        .filter(|members| !members.is_empty())
+    {
+        items.push(format!("members of the sudo group: {members}"));
+    }
+    info(format!("{count} rules"), items)
+}
+
+// Files
+
+fn is_file(_: &Path, meta: &Metadata) -> bool {
+    meta.is_file()
+}
+
+fn is_dir(_: &Path, meta: &Metadata) -> bool {
+    meta.is_dir()
+}
+
+fn is_library(path: &Path, meta: &Metadata) -> bool {
+    meta.is_file()
+        && path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(".so"))
+}
+
+/// The STIG leaves out the login records.
+fn is_private_log(path: &Path, meta: &Metadata) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    meta.is_file()
+        && !["wtmp", "btmp", "lastlog"]
+            .iter()
+            .any(|p| name.starts_with(p))
+}
+
+fn writable_by_others(meta: &Metadata) -> bool {
+    meta.mode() & 0o022 != 0
+}
+
+fn describe(path: &str, meta: &Metadata) -> String {
+    format!(
+        "{path} (mode {:04o}, uid {}, gid {})",
+        meta.mode() & 0o7777,
+        meta.uid(),
+        meta.gid()
+    )
+}
+
+/// Looks under `roots` for entries that match `kind` and are `bad`. Links are not followed.
+fn tree(
+    host: &Host,
+    roots: &[&str],
+    kind: fn(&Path, &Metadata) -> bool,
+    bad: impl Fn(&Metadata) -> bool,
+) -> Found {
+    let mut items = Vec::new();
+    let mut seen = 0usize;
+    let mut pending: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
+    while let Some(path) = pending.pop() {
+        let real = host.path(&path);
+        let meta = match fs::symlink_metadata(&real) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot read {path}: {e}")),
+        };
+        if meta.is_symlink() {
+            continue;
+        }
+        if kind(&real, &meta) {
+            seen += 1;
+            if bad(&meta) {
+                items.push(describe(&path, &meta));
+            }
+        }
+        if meta.is_dir() {
+            match fs::read_dir(&real) {
+                Ok(entries) => pending.extend(
+                    entries
+                        .flatten()
+                        .map(|e| format!("{path}/{}", e.file_name().to_string_lossy())),
+                ),
+                Err(e) => return Err(format!("cannot read {path}: {e}")),
+            }
+        }
+    }
+    if seen == 0 {
+        return Err(format!("nothing to check in {}", roots.join(", ")));
+    }
+    items.sort();
+    none_of_total(items, seen)
+}
+
+fn one(host: &Host, path: &str, ok: fn(&Metadata) -> bool) -> Found {
+    let meta = fs::metadata(host.path(path)).map_err(|e| format!("cannot read {path}: {e}"))?;
+    pass_if(ok(&meta), describe(path, &meta))
+}
+
+fn scanned(host: &Host, list: fn(&crate::scan::Scan) -> &Vec<String>) -> Found {
+    let scan = host.scan();
+    let items = list(scan).clone();
+    // A problem is certain even in a partial scan; its absence is not
+    if items.is_empty() && !scan.errors.is_empty() {
+        return Err(scan.errors[0].clone());
+    }
+    none_of(items)
+}
+
+fn sensitive_files(host: &Host) -> Found {
+    let groups = host.read("/etc/group")?;
+    let shadow = group_id(&groups, "shadow");
+    let mut files: Vec<(String, u32)> = [
+        ("/etc/passwd", 0o644),
+        ("/etc/group", 0o644),
+        ("/etc/shells", 0o644),
+        ("/etc/shadow", 0o640),
+        ("/etc/gshadow", 0o640),
+        ("/etc/sudoers", 0o440),
+        ("/etc/ssh/sshd_config", 0o644),
+    ]
+    .map(|(path, mode)| (path.to_string(), mode))
+    .into();
+    for (dir, matches, mode) in [
+        ("/etc/sudoers.d", "", 0o440),
+        ("/etc/ssh", "_key", 0o600),
+        ("/etc/ssh", "_key.pub", 0o644),
+    ] {
+        if let Ok(entries) = fs::read_dir(host.path(dir)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(matches) && entry.path().is_file() {
+                    files.push((format!("{dir}/{name}"), mode));
+                }
+            }
+        }
+    }
+    let mut items = Vec::new();
+    let mut seen = 0;
+    for (path, mode) in files {
+        let Ok(meta) = fs::metadata(host.path(&path)) else {
+            continue;
+        };
+        seen += 1;
+        let group_ok = meta.gid() == 0 || (path.ends_with("shadow") && Some(meta.gid()) == shadow);
+        if meta.mode() & 0o7777 & !mode != 0 || meta.uid() != 0 || !group_ok {
+            items.push(describe(&path, &meta));
+        }
+    }
+    for account in host.accounts()? {
+        if !(1000..60000).contains(&account.uid) {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(host.path(&account.home)) {
+            seen += 1;
+            if meta.uid() != account.uid || writable_by_others(&meta) {
+                items.push(describe(&account.home, &meta));
+            }
+        }
+    }
+    none_of_total(items, seen)
+}
+
+fn group_id(groups: &str, name: &str) -> Option<u32> {
+    groups.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == name)
+            .then(|| fields.nth(1)?.parse().ok())
+            .flatten()
+    })
+}
+
+fn journal_gid(host: &Host) -> Result<u32, String> {
+    group_id(&host.read("/etc/group")?, "systemd-journal")
+        .ok_or_else(|| "the systemd-journal group does not exist".to_string())
+}
+
+// Clock, mail, and disk
+
+fn utc_clock(host: &Host) -> Found {
+    let zone = match fs::read_link(host.path("/etc/localtime")) {
+        Ok(target) => {
+            let target = target.to_string_lossy();
+            target
+                .split_once("zoneinfo/")
+                .map_or(target.to_string(), |(_, zone)| zone.to_string())
+        }
+        // systemd uses UTC when the link does not exist
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "UTC".to_string(),
+        Err(e) => return Err(format!("cannot read /etc/localtime: {e}")),
+    };
+    let ok = [
+        "UTC",
+        "GMT",
+        "UCT",
+        "Universal",
+        "Zulu",
+        "GMT0",
+        "Greenwich",
+    ]
+    .contains(&zone.trim_start_matches("Etc/"));
+    pass_if(ok, zone)
+}
+
+fn has_mail_service(host: &Host) -> bool {
+    host.path("/usr/sbin/sendmail").exists()
+}
+
+fn local_mail(host: &Host) -> Found {
+    let open: Vec<String> = listening(host, "tcp")?
+        .into_iter()
+        .filter(|(port, local)| *port == 25 && !local)
+        .map(|_| "port 25 is open to the network".to_string())
+        .take(1)
+        .collect();
+    if open.is_empty() && !has_mail_service(host) {
+        return pass_if(true, "no mail service installed");
+    }
+    none_of(open)
+}
+
+fn mail_alias(host: &Host) -> Found {
+    if !has_mail_service(host) {
+        return Ok(outcome(Status::NotApplicable, "no mail service installed"));
+    }
+    let aliases = host.read("/etc/aliases").unwrap_or_default();
+    let root = aliases.lines().find_map(|l| {
+        let (name, target) = l.split_once(':')?;
+        (name.trim() == "root" && !target.trim().is_empty()).then(|| target.trim().to_string())
+    });
+    pass_if(
+        root.is_some(),
+        if root.is_some() {
+            "root has an alias"
+        } else {
+            "root has no alias"
+        },
+    )
+}
+
+/// Listening ports, and whether each one only accepts local connections.
+fn listening(host: &Host, protocol: &str) -> Result<BTreeSet<(u16, bool)>, String> {
+    let mut ports = parse_listening(&host.read(&format!("/proc/net/{protocol}"))?);
+    // The IPv6 table does not exist when IPv6 is turned off
+    if let Ok(text) = host.read(&format!("/proc/net/{protocol}6")) {
+        ports.extend(parse_listening(&text));
+    }
+    Ok(ports)
+}
+
+fn parse_listening(table: &str) -> BTreeSet<(u16, bool)> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // 0A is a TCP socket that listens; 07 is a UDP socket with no peer
+            if !["0A", "07"].contains(fields.get(3)?) {
+                return None;
+            }
+            let (address, port) = fields.get(1)?.split_once(':')?;
+            let ipv4 = address
+                .strip_prefix("0000000000000000FFFF0000")
+                .unwrap_or(address);
+            let local = address == "00000000000000000000000001000000"
+                || (ipv4.len() == 8 && ipv4.ends_with("7F"));
+            Some((u16::from_str_radix(port, 16).ok()?, local))
+        })
+        .collect()
+}
+
+fn open_ports(host: &Host) -> Found {
+    let mut items = Vec::new();
+    for protocol in ["tcp", "udp"] {
+        for (port, local) in listening(host, protocol)? {
+            if !local {
+                items.push(format!("{port}/{protocol}"));
+            }
+        }
+    }
+    info(
+        format!(
+            "{} not limited to this server (the firewall may still block them)",
+            items.len()
+        ),
+        items,
+    )
+}
+
+fn disk_encryption(host: &Host) -> Found {
+    let encrypted = fs::read_dir(host.path("/sys/class/block"))
+        .map_err(|e| format!("cannot read /sys/class/block: {e}"))?
+        .flatten()
+        .any(|entry| {
+            fs::read_to_string(entry.path().join("dm/uuid"))
+                .is_ok_and(|uuid| uuid.starts_with("CRYPT-"))
+        });
+    info(
+        if encrypted {
+            "an encrypted volume is in use"
+        } else {
+            "no encrypted volume in use"
+        },
+        vec![],
+    )
+}
+
+fn partitions(host: &Host) -> Found {
+    let mounts = host.read("/proc/self/mountinfo")?;
+    let points: BTreeSet<&str> = mounts.lines().filter_map(|l| l.split(' ').nth(4)).collect();
+    let separate: Vec<String> = [
+        "/boot", "/home", "/opt", "/srv", "/tmp", "/usr", "/var", "/var/log", "/var/tmp",
+    ]
+    .iter()
+    .filter(|p| points.contains(*p))
+    .map(|p| p.to_string())
+    .collect();
+    info(format!("{} separate", separate.len()), separate)
+}
+
+#[cfg(test)]
+mod tests;
