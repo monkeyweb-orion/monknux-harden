@@ -54,6 +54,21 @@ fn one_guide_only() {
 }
 
 #[test]
+fn report_only_rules_do_not_fail() {
+    // Nothing separates /tmp between accounts in an empty folder
+    let report = sample(None);
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.id == "MNX-ACC-005")
+        .unwrap();
+    assert_eq!(check.status, Status::Info);
+    assert_eq!(check.found, "all accounts share /tmp and /var/tmp");
+    let rule = report.rules.iter().find(|r| r.id == "R55").unwrap();
+    assert_eq!(rule.result, RuleResult::Review);
+}
+
+#[test]
 fn control_characters_do_not_reach_the_terminal() {
     assert_eq!(clean("a\u{1b}[31m\nb"), "a?[31m?b");
 }

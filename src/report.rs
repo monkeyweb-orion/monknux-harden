@@ -138,11 +138,25 @@ pub fn build(catalog: &Catalog, host: &Host, source: Option<Source>) -> Report {
         .map(|r| (r.id.as_str(), r.source))
         .collect();
 
+    let decision_of: BTreeMap<&str, Decision> = catalog
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str(), r.decision))
+        .collect();
+
     let outcomes: Vec<(usize, Outcome)> = CHECKS
         .iter()
         .enumerate()
         .filter(|(_, c)| c.refs.iter().any(|id| wanted(source_of[id])))
-        .map(|(at, c)| (at, c.run(host)))
+        .map(|(at, c)| {
+            let mut outcome = c.run(host);
+            // Rules that are only reported never count as met or not met
+            let report_only = c.refs.iter().all(|id| decision_of[id] == Decision::Report);
+            if report_only && matches!(outcome.status, Status::Pass | Status::Fail) {
+                outcome.status = Status::Info;
+            }
+            (at, outcome)
+        })
         .collect();
 
     let mut summary = Summary::default();
@@ -264,8 +278,13 @@ pub fn to_text(report: &Report, all: bool) -> Result<String> {
                 continue;
             }
             writeln!(out, "      Found:    {}", clean(&check.found))?;
-            if status != Status::Info {
-                writeln!(out, "      Expected: {}", check.expected)?;
+            if check.expected != "reported only" {
+                let label = if status == Status::Info {
+                    "Guide:   "
+                } else {
+                    "Expected:"
+                };
+                writeln!(out, "      {label} {}", check.expected)?;
             }
             let shown = if all { check.items.len() } else { MAX_ITEMS };
             for item in check.items.iter().take(shown) {

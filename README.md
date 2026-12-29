@@ -41,7 +41,7 @@ It also runs without `sudo`, but then some checks appear as "Not checked".
 | Not applicable | About something the server does not have |
 | Not adopted | Left out on purpose |
 
-Version `0.1` checks the 57 rules of the Basic level. The Reinforced and Maximum levels come later.
+Version `0.1` checks the 51 rules of the Basic level. The Reinforced and Maximum levels come later.
 
 ## Limits
 
