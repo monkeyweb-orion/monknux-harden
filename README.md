@@ -20,7 +20,9 @@ sudo /usr/libexec/monknux/monknux-harden report
 | `--source anssi` or `--source stig` | Uses the rules of one guide only |
 | `--json` | Prints the report as JSON ([schema](schemas/v1/monknux-harden-report.schema.json)) |
 
-It also runs without `sudo`, but then some checks appear as "Not checked".
+It also runs without `sudo`, but then the checks that need root are skipped, and the report says how many.
+
+Colors are only used in a terminal. Set `NO_COLOR=1` to turn them off.
 
 | Exit status | Meaning |
 |---|---|

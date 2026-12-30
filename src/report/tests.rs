@@ -73,6 +73,65 @@ fn control_characters_do_not_reach_the_terminal() {
     assert_eq!(clean("a\u{1b}[31m\nb"), "a?[31m?b");
 }
 
+#[test]
+fn every_check_belongs_to_one_group() {
+    for check in CHECKS {
+        let groups = GROUPS.iter().filter(|(p, _)| check.id.starts_with(p));
+        assert_eq!(groups.count(), 1, "{}", check.id);
+    }
+}
+
+#[test]
+fn checks_that_need_root_take_one_line() {
+    let report = sample(None);
+    let count = CHECKS.iter().filter(|c| c.needs_root).count();
+    let short = to_text(&report, false, false).unwrap();
+    assert!(short.contains(&format!(
+        "\n{count} checks need root: run again with sudo.\n"
+    )));
+    assert!(!short.contains(REQUIRES_ROOT));
+    assert!(!short.contains("MNX-SSH-002"));
+    // With --all they are still listed one by one
+    let long = to_text(&report, true, false).unwrap();
+    assert_eq!(long.matches(REQUIRES_ROOT).count(), count);
+    assert!(CHECKS.iter().all(|c| long.contains(c.id)));
+}
+
+#[test]
+fn failures_show_what_was_found_and_expected() {
+    let mut report = sample(None);
+    let check = &mut report.checks[1];
+    assert_eq!(check.id, "MNX-KRN-002");
+    check.status = Status::Fail;
+    check.found = "kernel.dmesg_restrict = 0".to_string();
+    let text = to_text(&report, false, false).unwrap();
+    assert!(text.contains(
+        "  FAIL     MNX-KRN-002  Kernel log is restricted\n           \
+         kernel.dmesg_restrict = 0 (expected: kernel.dmesg_restrict = 1)\n           \
+         Rules: UBTU-24-600140\n"
+    ));
+}
+
+#[test]
+fn colors_only_add_escape_codes() {
+    let report = sample(None);
+    let plain = to_text(&report, true, false).unwrap();
+    let mut colored = to_text(&report, true, true).unwrap();
+    assert!(!plain.contains('\u{1b}'));
+    assert!(colored.contains('\u{1b}'));
+    for code in [
+        term::RED,
+        term::GREEN,
+        term::YELLOW,
+        term::BOLD,
+        term::DIM,
+        "0",
+    ] {
+        colored = colored.replace(&format!("\u{1b}[{code}m"), "");
+    }
+    assert_eq!(colored, plain);
+}
+
 /// Supports only the keywords that our schema uses, and rejects any other.
 fn validate(schema: &Value, value: &Value, at: &str) {
     for (keyword, rule) in schema.as_object().unwrap() {

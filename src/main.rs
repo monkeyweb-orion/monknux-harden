@@ -3,6 +3,7 @@ mod checks;
 mod host;
 mod report;
 mod scan;
+mod term;
 
 use anyhow::Result;
 use catalog::Source;
@@ -61,7 +62,7 @@ fn run() -> Result<ExitCode> {
     let text = if json {
         serde_json::to_string_pretty(&report)? + "\n"
     } else {
-        report::to_text(&report, all)?
+        report::to_text(&report, all, term::colors_enabled())?
     };
     io::stdout().lock().write_all(text.as_bytes())?;
     Ok(if report.summary.fail > 0 {

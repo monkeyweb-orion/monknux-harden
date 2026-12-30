@@ -29,6 +29,9 @@ pub struct Outcome {
     pub items: Vec<String>,
 }
 
+/// Shown for the checks that were skipped because the program does not run as root.
+pub const REQUIRES_ROOT: &str = "requires root";
+
 type Found = Result<Outcome, String>;
 
 pub struct Check {
@@ -43,7 +46,7 @@ pub struct Check {
 impl Check {
     pub fn run(&self, host: &Host) -> Outcome {
         if self.needs_root && !host.is_root {
-            return outcome(Status::NotChecked, "requires root");
+            return outcome(Status::NotChecked, REQUIRES_ROOT);
         }
         (self.run)(host).unwrap_or_else(|e| outcome(Status::NotChecked, e))
     }
