@@ -2,7 +2,7 @@
 
 Rule-by-rule hardening report for [Monknux OS](https://monknux.monkey.eng.br). It checks a server against rules from the French ANSSI BP-028 guide and the Ubuntu 24.04 STIG, and shows which ones the server meets, which ones it does not, and which ones we left out, with the reason.
 
-> **Status:** `0.1` is in development and has not been released. It only reports: it never changes the server. Applying and undoing settings is planned for `0.2`.
+> **Status:** `0.1` only reports: it never changes the server. Applying and undoing settings is planned for `0.2`.
 
 This is not a certification, and it does not claim STIG or ANSSI compliance. There is no STIG for Debian, so the Ubuntu 24.04 one is used as a reference.
 
