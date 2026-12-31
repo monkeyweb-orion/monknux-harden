@@ -101,29 +101,7 @@ impl Store {
     }
 
     pub fn last(&self) -> Result<Option<(u32, Generation)>> {
-        let mut last = None;
-        for entry in fs::read_dir(&self.dir).context("cannot read the saved changes")? {
-            let name = entry?.file_name();
-            let number = name
-                .to_str()
-                .and_then(|n| n.strip_suffix(".json"))
-                .and_then(|n| n.parse::<u32>().ok());
-            last = last.max(number);
-        }
-        let Some(number) = last else { return Ok(None) };
-        let path = self.path(number);
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        let generation: Generation = serde_json::from_str(&text)
-            .with_context(|| format!("{} is not valid", path.display()))?;
-        if generation.format != FORMAT {
-            bail!(
-                "{} was made by monknux-harden {}, which uses another format",
-                path.display(),
-                generation.version
-            );
-        }
-        Ok(Some((number, generation)))
+        last_in(&self.dir)
     }
 
     pub fn save(&self, number: u32, generation: &Generation) -> Result<()> {
@@ -137,6 +115,55 @@ impl Store {
     pub fn remove(&self, number: u32) -> Result<()> {
         remove_file(&self.path(number))
     }
+}
+
+/// Whether another command is running. Creates nothing, unlike `Store::open`.
+pub fn is_busy(host: &Host) -> Result<bool> {
+    let lock = match File::open(host.path(DIR).join("lock")) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).context("cannot open the lock of the saved changes"),
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e).context("cannot read the lock"),
+    }
+}
+
+/// The last saved change, for commands that only read.
+pub fn last(host: &Host) -> Result<Option<(u32, Generation)>> {
+    let dir = host.path(DIR).join("generations");
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => last_in(&dir),
+    }
+}
+
+fn last_in(dir: &Path) -> Result<Option<(u32, Generation)>> {
+    let mut last = None;
+    for entry in fs::read_dir(dir).context("cannot read the saved changes")? {
+        let name = entry?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse::<u32>().ok());
+        last = last.max(number);
+    }
+    let Some(number) = last else { return Ok(None) };
+    let path = dir.join(format!("{number}.json"));
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let generation: Generation =
+        serde_json::from_str(&text).with_context(|| format!("{} is not valid", path.display()))?;
+    if generation.format != FORMAT {
+        bail!(
+            "{} was made by monknux-harden {}, which uses another format",
+            path.display(),
+            generation.version
+        );
+    }
+    Ok(Some((number, generation)))
 }
 
 fn private_dir(dir: &Path) -> Result<()> {

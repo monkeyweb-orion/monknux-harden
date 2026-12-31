@@ -2,6 +2,7 @@ mod admin;
 mod catalog;
 mod checks;
 mod confirm;
+mod doctor;
 mod engine;
 mod generation;
 mod host;
@@ -9,11 +10,14 @@ mod item;
 mod report;
 mod scan;
 mod ssh;
+mod status;
 mod sudo;
 mod sysctl;
 mod term;
 #[cfg(test)]
 mod test_folder;
+#[cfg(test)]
+mod test_schema;
 
 use anyhow::{Result, bail};
 use catalog::Source;
@@ -68,14 +72,24 @@ enum Command {
     Confirm,
     /// Show whether the applied settings are still in place
     ///
-    /// Exit status: 0 if they are, 1 on error, 2 on wrong usage, 3 if anything is different.
-    Status,
+    /// Without root, some settings cannot be checked, and the text says which ones.
+    ///
+    /// Exit status: 0 if nothing is different, 1 on error, 2 on wrong usage, 3 if anything is
+    /// different, or if a change was not confirmed in time and is still there.
+    Status {
+        /// Print the status as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Put back what the last apply changed
     Undo {
         /// Discard edits made by hand to the files of this program
         #[arg(long)]
         force: bool,
     },
+    /// Used by `monknuxctl doctor`: prints its checks as JSON
+    #[command(hide = true)]
+    DoctorChecks,
     /// Used by the timer and at boot: undoes a change that was not confirmed
     #[command(hide = true)]
     Rollback {
@@ -191,11 +205,23 @@ fn run() -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Status => {
-            require_root(&host)?;
-            let (text, ok) = engine::status(&host, &generation::Store::open(&host)?)?;
-            print(&text)?;
-            Ok(exit_code(ok))
+        Command::Status { json } => {
+            if host.is_root && generation::is_busy(&host)? {
+                bail!("another monknux-harden command is running");
+            }
+            let status = status::Status::read(&host)?;
+            print(&if json {
+                serde_json::to_string_pretty(&status)? + "\n"
+            } else {
+                status.to_text()
+            })?;
+            Ok(exit_code(status.is_ok()))
+        }
+        Command::DoctorChecks => {
+            let busy = host.is_root && generation::is_busy(&host).unwrap_or(false);
+            let output = doctor::checks(&host, busy);
+            print(&(serde_json::to_string_pretty(&output)? + "\n"))?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Undo { force } => {
             require_root(&host)?;

@@ -19,10 +19,12 @@ const HEADER: &str = "\
 ";
 
 /// Every file that this program may write.
-const FILES: [&str; 3] = [sysctl::FILE, ssh::FILE, sudo::FILE];
+pub const FILES: [&str; 3] = [sysctl::FILE, ssh::FILE, sudo::FILE];
+
+type Groups = Vec<(&'static str, Vec<Item>)>;
 
 pub struct Plan {
-    groups: Vec<(&'static str, Vec<Item>)>,
+    groups: Groups,
     kernel: Vec<Value>,
     files: Vec<PlannedFile>,
     /// Account that can take over from root, if its login is turned off. If there is none, why.
@@ -52,41 +54,47 @@ impl PlannedFile {
     }
 }
 
+/// Every setting of the level. For the kernel, also its values and the lines for `sysctl.d`.
+pub fn read_items(host: &Host) -> (Groups, Vec<Value>, String) {
+    let mut kernel = Vec::new();
+    let mut kernel_items = Vec::new();
+    let mut kernel_lines = String::new();
+    for setting in SETTINGS {
+        let state = setting.state(host);
+        kernel_items.push(setting.item(&state));
+        if let sysctl::State::Known(values) = state {
+            kernel_lines += &setting.lines(&values);
+            kernel.extend(values);
+        }
+    }
+    let groups = vec![
+        ("Kernel settings", kernel_items),
+        ("SSH", ssh::items(host)),
+        ("sudo", vec![sudo::item(host)]),
+    ];
+    (groups, kernel, kernel_lines)
+}
+
 impl Plan {
     pub fn new(host: &Host) -> Result<Plan> {
-        let mut kernel = Vec::new();
-        let mut kernel_items = Vec::new();
-        let mut kernel_lines = String::new();
-        for setting in SETTINGS {
-            let state = setting.state(host);
-            kernel_items.push(setting.item(&state));
-            if let sysctl::State::Known(values) = state {
-                kernel_lines += &setting.lines(&values);
-                kernel.extend(values);
-            }
-        }
-        let ssh_items = ssh::items(host);
-        let sudo_item = sudo::item(host);
+        let (groups, kernel, kernel_lines) = read_items(host);
+        let ssh_items = &groups[1].1;
 
         // Without root, some folders cannot be read: the plan says so, and still shows the rest
         let mut files = Vec::new();
         if host.is_root {
             files.push(PlannedFile::new(host, sysctl::FILE, &kernel_lines, 0o644)?);
             if ssh::is_installed(host) {
-                let lines = ssh::lines(&ssh_items);
+                let lines = ssh::lines(ssh_items);
                 files.push(PlannedFile::new(host, ssh::FILE, &lines, 0o644)?);
             }
             if sudo::is_installed(host) {
                 files.push(PlannedFile::new(host, sudo::FILE, sudo::LINES, 0o440)?);
             }
         }
-        let admin = ssh::closes_root(&ssh_items).then(|| admin::find(host));
+        let admin = ssh::closes_root(ssh_items).then(|| admin::find(host));
         Ok(Plan {
-            groups: vec![
-                ("Kernel settings", kernel_items),
-                ("SSH", ssh_items),
-                ("sudo", vec![sudo_item]),
-            ],
+            groups,
             kernel,
             files,
             admin,
@@ -362,7 +370,7 @@ pub fn undo(host: &Host, store: &Store, watchdog: &impl Watchdog, force: bool) -
     Ok(true)
 }
 
-fn difference(applied: &Content, current: Option<&Content>) -> String {
+pub fn difference(applied: &Content, current: Option<&Content>) -> String {
     let Some(current) = current else {
         return "  The file was removed\n".to_string();
     };
@@ -382,67 +390,6 @@ fn difference(applied: &Content, current: Option<&Content>) -> String {
         out += "  Only the order or the number of lines changed\n";
     }
     out
-}
-
-/// Text for the user, and whether everything is as it was applied.
-pub fn status(host: &Host, store: &Store) -> Result<(String, bool)> {
-    let last = store.last()?;
-    let mut drift = Vec::new();
-    let Some((number, saved)) = last else {
-        for path in FILES {
-            if generation::read_file(&host.path(path))?.is_some() {
-                let text = format!(
-                    "{path} exists, but there is no saved change to undo.\n\
-                     It may come from a restored backup. Run plan to compare it with this server.\n"
-                );
-                return Ok((text, false));
-            }
-        }
-        return Ok(("No level applied.\n".to_string(), true));
-    };
-    for file in &saved.files {
-        let current = generation::read_file(&host.path(&file.path))?;
-        if current.as_ref() != Some(&file.after) {
-            drift.push(format!(
-                "{}\n{}",
-                file.path,
-                difference(&file.after, current.as_ref()).trim_end()
-            ));
-        }
-    }
-    for item in Plan::new(host)?.items() {
-        match &item.state {
-            State::Missing(_) | State::Keep(_) => {}
-            State::Unreadable(e) => drift.push(e.clone()),
-            State::Change { from, to } => {
-                drift.push(format!("{} is {from}, expected {to}", item.name));
-            }
-        }
-    }
-    let mut out = format!(
-        "Reinforced level applied by monknux-harden {} (kernel settings, SSH, and sudo).\n\
-         Saved changes: {number}\n",
-        saved.version
-    );
-    match Pending::load(host)?.map(|p| p.phase(host)).transpose()? {
-        None => {}
-        Some(Phase::Waiting(left)) => {
-            out += &format!("Not confirmed yet: it will be undone in {left} s.\n");
-        }
-        Some(Phase::Expired) => {
-            drift.push("the change was not confirmed in time, and was not undone".to_string());
-        }
-    }
-    if drift.is_empty() {
-        out += "Everything is as it was applied.\n";
-    } else {
-        out += &format!("\nDifferent from what was applied ({})\n", drift.len());
-        for line in &drift {
-            out += &format!("  {line}\n");
-        }
-        out += "\nRun apply to set them again.\n";
-    }
-    Ok((out, drift.is_empty()))
 }
 
 #[cfg(test)]

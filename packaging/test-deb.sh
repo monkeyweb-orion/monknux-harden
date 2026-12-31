@@ -37,10 +37,15 @@ mkdir -m 777 /srv/open
 expect MNX-FIL-003 fail "shared folder without the sticky bit"
 rmdir /srv/open
 
+DOCTOR=/usr/libexec/monknux/doctor.d/harden
+env -i "$DOCTOR" > /tmp/doctor.json || fail "the doctor checks failed"
+grep -q '"checks": \[\]' /tmp/doctor.json || fail "the doctor has checks before any level is applied"
+test ! -e /var/lib/monknux/harden || fail "the doctor checks created files"
+
 mkdir -p /var/lib/monknux/harden
 touch /var/lib/monknux/harden/pending.json
 if dpkg -r monknux-harden 2>/dev/null; then fail "removed with a change waiting for confirmation"; fi
 rm /var/lib/monknux/harden/pending.json
 dpkg -r monknux-harden
-test ! -e "$HARDEN" || fail "the program was not removed"
+test ! -e "$HARDEN" && test ! -e "$DOCTOR" || fail "the program was not removed"
 echo "OK: $(basename "$DEB")"

@@ -1,5 +1,9 @@
 use super::*;
+use crate::doctor;
+use crate::status::{Confirmation, Outcome, Status};
 use crate::test_folder::Folder;
+use crate::test_schema::validate;
+use serde_json::Value as Json;
 use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -214,8 +218,7 @@ fn undo_now(folder: &Folder, force: bool) -> Result<bool> {
 }
 
 fn is_as_applied(folder: &Folder) -> bool {
-    let host = host_of(folder);
-    status(&host, &Store::wait(&host).unwrap()).unwrap().1
+    Status::read(&host_of(folder)).unwrap().is_ok()
 }
 
 #[test]
@@ -555,4 +558,132 @@ fn settings_that_another_file_overrides_are_not_kept() {
         assert!(error.contains("is still"), "{error}");
         assert_eq!(snapshot(&folder), before);
     }
+}
+
+/// Reads the status, after checking its JSON against the schema.
+fn status_of(host: &Host) -> Status {
+    let schema = include_str!("../../schemas/v1/monknux-harden-status.schema.json");
+    let status = Status::read(host).unwrap();
+    validate(
+        &serde_json::from_str(schema).unwrap(),
+        &serde_json::to_value(&status).unwrap(),
+        "status",
+    );
+    status
+}
+
+/// ID and status of each check for `monknuxctl doctor`.
+fn doctor_of(host: &Host) -> Vec<(String, String)> {
+    let output = serde_json::to_value(doctor::checks(host, false)).unwrap();
+    assert_eq!(output["schema_version"], 1);
+    let text = |check: &Json, key: &str| check[key].as_str().unwrap().to_string();
+    let checks = output["checks"].as_array().unwrap();
+    checks
+        .iter()
+        .map(|c| (text(c, "id"), text(c, "status")))
+        .collect()
+}
+
+fn doctor_says(host: &Host, settings: &str, confirmation: &str) {
+    let expected = [("settings", settings), ("confirmation", confirmation)];
+    assert_eq!(
+        doctor_of(host),
+        expected.map(|(id, status)| (id.to_string(), status.to_string()))
+    );
+}
+
+#[test]
+fn status_follows_a_change() {
+    let folder = server_with_ssh();
+    let host = host_of(&folder);
+    assert_eq!(status_of(&host).result, Outcome::NotApplied);
+    assert_eq!(status_of(&host).to_text(), "No level applied.\n");
+    // Installing the package must not add anything to the doctor, nor create files
+    assert!(doctor_of(&host).is_empty());
+    assert!(!generation::is_busy(&host).unwrap());
+    assert!(!folder.0.join("var").exists());
+
+    let timer = FakeTimer::default();
+    try_now(&folder, &timer).unwrap();
+    let host = host_of(&folder);
+    let status = status_of(&host);
+    assert_eq!(status.result, Outcome::InPlace);
+    let left = Confirmation::Waiting {
+        seconds_left: Some(60),
+    };
+    assert_eq!(status.confirmation, left);
+    assert!(status.is_ok());
+    doctor_says(&host, "ok", "warn");
+
+    set_boot(&folder, "boot-1", "1060.00 900.00");
+    let status = status_of(&host);
+    assert_eq!(status.confirmation, Confirmation::Expired);
+    assert!(!status.is_ok());
+    doctor_says(&host, "ok", "fail");
+
+    set_boot(&folder, "boot-1", "1059.00 900.00");
+    set_session(&folder, "8");
+    assert!(confirm_now(&folder, &timer).unwrap());
+    doctor_says(&host, "ok", "ok");
+
+    folder.write("proc/sys/kernel/sysrq", "1", 0o644);
+    folder.write(ETC, "kernel.sysrq = 1\n", 0o644);
+    let status = status_of(&host);
+    assert_eq!(status.result, Outcome::Different);
+    let text = status.to_text();
+    assert!(
+        text.contains("Different from what was applied (2)\n"),
+        "{text}"
+    );
+    assert!(text.contains("  kernel.sysrq is 1, expected 0\n"), "{text}");
+    assert!(text.contains("\n  + kernel.sysrq = 1\n"), "{text}");
+    doctor_says(&host, "fail", "ok");
+}
+
+#[test]
+fn status_without_root_says_what_it_could_not_check() {
+    let folder = server_with_ssh();
+    let user = || {
+        Host::new(&folder.0, false)
+            .with_programs(Rc::new(|_, _| Err("no hostkeys available".to_string())))
+    };
+    assert_eq!(status_of(&user()).result, Outcome::NotApplied);
+    apply_now(&folder).unwrap();
+    let status = status_of(&user());
+    assert_eq!(status.result, Outcome::PartlyChecked);
+    assert!(status.is_ok());
+    assert_eq!(status.saved_changes, None);
+    assert_eq!(status.not_checked.len(), 5);
+    let text = status.to_text();
+    assert!(text.contains("because they need root (5): PermitRootLogin, "));
+    assert!(!text.contains("Everything is as it was applied"));
+    doctor_says(&user(), "warn", "ok");
+
+    let unit = "etc/systemd/system/sysinit.target.wants/monknux-harden-rollback.service";
+    folder.write(unit, "", 0o644);
+    let waiting = Confirmation::Waiting { seconds_left: None };
+    assert_eq!(status_of(&user()).confirmation, waiting);
+    doctor_says(&user(), "warn", "warn");
+
+    folder.write("proc/sys/kernel/sysrq", "1", 0o644);
+    assert_eq!(status_of(&user()).result, Outcome::Different);
+}
+
+#[test]
+fn doctor_reports_what_it_cannot_read() {
+    let folder = server();
+    apply_now(&folder).unwrap();
+    folder.write("var/lib/monknux/harden/generations/1.json", "{", 0o600);
+    let only = |status: &str| vec![("settings".to_string(), status.to_string())];
+    assert_eq!(doctor_of(&host_of(&folder)), only("warn"));
+}
+
+#[test]
+fn status_notices_another_command() {
+    let folder = server();
+    let host = host_of(&folder);
+    let _running = Store::wait(&host).unwrap();
+    assert!(generation::is_busy(&host).unwrap());
+    let output = serde_json::to_value(doctor::checks(&host, true)).unwrap();
+    assert_eq!(output["checks"][0]["status"], "warn");
 }

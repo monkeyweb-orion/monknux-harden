@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::process::Command;
 
 use crate::generation::{self, Content};
@@ -10,6 +11,7 @@ use crate::host::Host;
 /// Also checked by `monknux-harden-rollback.service` and by the package before its removal.
 const PENDING: &str = "/var/lib/monknux/harden/pending.json";
 const BOOT_UNIT: &str = "monknux-harden-rollback.service";
+const BOOT_LINK: &str = "/etc/systemd/system/sysinit.target.wants/monknux-harden-rollback.service";
 const TIMER: &str = "monknux-harden-confirm";
 const NO_SESSION: &str = "4294967295";
 
@@ -84,6 +86,11 @@ impl Pending {
 /// Without the pending file, neither the timer nor the boot service does anything.
 pub fn clear(host: &Host) -> Result<()> {
     generation::remove_file(&host.path(PENDING))
+}
+
+/// Readable without root: `apply` enables this unit, and `confirm` and `undo` disable it.
+pub fn boot_unit_enabled(host: &Host) -> bool {
+    fs::symlink_metadata(host.path(BOOT_LINK)).is_ok()
 }
 
 fn read_line(host: &Host, path: &str) -> Result<String> {

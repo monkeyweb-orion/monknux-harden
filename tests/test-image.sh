@@ -121,6 +121,13 @@ kernel() { { sudo sysctl -a 2>/dev/null; sudo sshd -T; } | grep -E '^(permitroot
 same() { diff "$1" "$2" || { echo "$3"; exit 1; }; }
 EOF
 
+cat >> "$TMP/functions.sh" <<'EOF'
+DOCTOR=/usr/libexec/monknux/doctor.d/harden
+# "ID status" of each check, in one line. The program must work without any environment
+doctor() { "$@" env -i "$DOCTOR" | python3 -c 'import json, sys; print(*(c["id"] + " " + c["status"] for c in json.load(sys.stdin)["checks"]))'; }
+expect() { [ "$1" = "$2" ] || { echo "expected \"$2\", found \"$1\""; exit 1; }; }
+EOF
+
 restart() {
     local boot
     boot="$(guest cat /proc/sys/kernel/random/boot_id)"
@@ -138,6 +145,12 @@ is_original() {
 EOF
 
 guest_test "apply, undo, and the timer failed" <<'EOF'
+# Nothing is applied: no checks for the doctor, and nothing is created
+"$HARDEN" status | grep -qx 'No level applied.'
+sudo "$HARDEN" status --json | grep -q '"result": "not-applied"'
+expect "$(doctor sudo)" ""
+expect "$(doctor env)" ""
+if sudo test -e /var/lib/monknux/harden; then echo "status or doctor created files"; exit 1; fi
 # As a provider would do. Without our settings, this one is used
 printf 'PermitRootLogin yes\nMaxAuthTries 6\n' | sudo tee /etc/ssh/sshd_config.d/50-test.conf > /dev/null
 etc > ~/etc.before; kernel > ~/kernel.before
@@ -153,6 +166,8 @@ is_original "a refused apply"
 sudo "$HARDEN" apply reinforced --yes
 sudo "$HARDEN" status
 if sudo "$HARDEN" confirm; then echo "confirmed from the same session"; exit 1; fi
+expect "$(doctor sudo)" "settings ok confirmation warn"
+expect "$(doctor env)" "settings warn confirmation warn"
 sudo "$HARDEN" undo
 is_original undo
 sudo "$HARDEN" apply reinforced --yes --confirm 10 > /dev/null
@@ -183,6 +198,14 @@ EOF
 guest_test "a new connection could not confirm" <<'EOF'
 sudo "$HARDEN" confirm
 sudo "$HARDEN" status
+"$HARDEN" status
+expect "$(doctor sudo)" "settings ok confirmation ok"
+expect "$(doctor env)" "settings warn confirmation ok"
+sudo sysctl -q kernel.sysrq=1
+code=0; "$HARDEN" status || code=$?
+expect "$code" 3
+expect "$(doctor sudo)" "settings fail confirmation ok"
+sudo sysctl -q kernel.sysrq=0
 sudo sshd -T > /tmp/sshd.now
 grep -qx 'permitrootlogin no' /tmp/sshd.now
 grep -qx 'maxauthtries 3' /tmp/sshd.now
