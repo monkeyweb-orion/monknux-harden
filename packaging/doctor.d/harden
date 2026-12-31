@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/libexec/monknux/monknux-harden doctor-checks

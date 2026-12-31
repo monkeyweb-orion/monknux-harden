@@ -26,6 +26,7 @@ trap 'rm -rf "$STAGE"' EXIT
 DOC="$STAGE/usr/share/doc/$PKG"
 install -d "$DOC" "$STAGE/DEBIAN"
 install -Dm755 "$BIN" "$STAGE/usr/libexec/monknux/$PKG"
+install -Dm755 packaging/doctor.d/harden "$STAGE/usr/libexec/monknux/doctor.d/harden"
 install -Dm644 packaging/systemd/monknux-harden-rollback.service \
     "$STAGE/usr/lib/systemd/system/monknux-harden-rollback.service"
 install -m644 LICENSE "$DOC/copyright"

@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://monknux.monkey.eng.br/schemas/v1/monknux-harden-status.schema.json",
+  "title": "monknux-harden status --json (v1)",
+  "description": "Output of `monknux-harden status --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "version",
+    "running_as_root",
+    "result",
+    "confirmation",
+    "differences",
+    "not_checked"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "version": { "type": "string" },
+    "running_as_root": { "type": "boolean" },
+    "result": {
+      "description": "partly-checked: nothing is different, but some settings can only be read by root.",
+      "type": "string",
+      "enum": ["not-applied", "in-place", "partly-checked", "different"]
+    },
+    "level": {
+      "description": "Absent if no level is applied.",
+      "type": "string",
+      "enum": ["reinforced"]
+    },
+    "applied_by": {
+      "description": "Version of monknux-harden that made the last change. Only with root.",
+      "type": "string"
+    },
+    "saved_changes": {
+      "description": "How many times undo can go back. Only with root.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "confirmation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": {
+          "description": "expired: the time is over, and the change was not undone.",
+          "type": "string",
+          "enum": ["none", "waiting", "expired"]
+        },
+        "seconds_left": {
+          "description": "Only with root, and only while waiting.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "differences": {
+      "description": "Files and settings that are not as they were applied.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "detail"],
+        "properties": {
+          "name": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    },
+    "not_checked": {
+      "description": "Settings that need root.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "detail"],
+        "properties": {
+          "name": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

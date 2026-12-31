@@ -51,6 +51,17 @@ sudo /usr/libexec/monknux/monknux-harden undo
 - What was there before is saved in `/var/lib/monknux/harden`. `undo` puts back the last change.
 - If one of these files was edited by hand, `undo` stops and shows the difference. `undo --force` discards the edits.
 
+### Status and monitoring
+
+`status --json` prints the same information as JSON ([schema](schemas/v1/monknux-harden-status.schema.json)). Without `sudo`, `status` still finds changes in the kernel settings that any account can read, and lists the settings that it could not check.
+
+From Monknux OS `0.5.0`, `monknuxctl doctor` includes two checks once a level is applied:
+
+| Check | Warning | Failure |
+|---|---|---|
+| `harden.settings` | Could not be fully checked, for example without `sudo` | Something is different from what was applied |
+| `harden.confirmation` | A change is waiting for confirmation | A change was not confirmed in time, and is still there |
+
 ## Results
 
 | Result | Meaning |
