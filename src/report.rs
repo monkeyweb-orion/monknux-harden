@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::catalog::{Catalog, Decision, Source};
-use crate::checks::{CHECKS, Outcome, Status};
+use crate::checks::{CHECKS, Outcome, REQUIRES_ROOT, Status};
 use crate::host::Host;
+use crate::term;
 
 pub const NOTICE: &str =
     "This is not a certification, and does not claim STIG or ANSSI compliance.";
@@ -245,64 +246,88 @@ fn rule_result(decision: Decision, checks: &[Status]) -> RuleResult {
 
 const MAX_ITEMS: usize = 5;
 
-pub fn to_text(report: &Report, all: bool) -> Result<String> {
+/// Prefix of the check IDs and the heading of each group, in the order shown.
+const GROUPS: &[(&str, &str)] = &[
+    ("MNX-KRN-", "Kernel"),
+    ("MNX-MAC-", "AppArmor"),
+    ("MNX-PKG-", "Packages and updates"),
+    ("MNX-SSH-", "SSH"),
+    ("MNX-ACC-", "Accounts and passwords"),
+    ("MNX-SUD-", "sudo"),
+    ("MNX-FIL-", "Files"),
+    ("MNX-LOG-", "Logs"),
+    ("MNX-SYS-", "Clock, mail, disk, and network"),
+];
+
+/// Order inside each group, with the label, its color, and the wording of the summary.
+const STATUSES: [(Status, &str, &str, &str); 5] = [
+    (Status::Fail, "FAIL", term::RED, "failed"),
+    (Status::NotChecked, "NOT RUN", term::YELLOW, "not run"),
+    (Status::Info, "REVIEW", term::YELLOW, "to review"),
+    (Status::Pass, "PASS", term::GREEN, "passed"),
+    (Status::NotApplicable, "N/A", term::DIM, "not applicable"),
+];
+
+pub fn to_text(report: &Report, all: bool, color: bool) -> Result<String> {
+    let paint = |code: &str, text: &str| term::paint(color, code, text);
     let mut out = String::new();
     let guides: Vec<String> = report
         .guides
         .iter()
         .map(|g| format!("{} {}", g.name, g.version))
         .collect();
-    writeln!(out, "Hardening report for {}", report.hostname)?;
+    let title = format!("Hardening report for {}", clean(&report.hostname));
+    writeln!(out, "{}", paint(term::BOLD, &title))?;
     writeln!(out, "Based on {}", guides.join(" and "))?;
 
-    for (status, heading) in [
-        (Status::Fail, "Does not meet the rule"),
-        (Status::NotChecked, "Could not be checked"),
-        (Status::Info, "For you to review"),
-        (Status::Pass, "Meets the rule"),
-        (Status::NotApplicable, "Does not apply"),
-    ] {
-        let checks: Vec<&CheckEntry> = report
+    let counts: Vec<String> = STATUSES
+        .iter()
+        .filter_map(|(status, _, code, wording)| {
+            let count = report.checks.iter().filter(|c| c.status == *status).count();
+            (count > 0).then(|| paint(code, &format!("{count} {wording}")))
+        })
+        .collect();
+    writeln!(
+        out,
+        "\nChecks ({}): {}",
+        report.checks.len(),
+        counts.join(", ")
+    )?;
+    let need_root = report.checks.iter().filter(|c| needs_root(c)).count();
+    if need_root > 0 {
+        let checks = if need_root == 1 {
+            "check needs"
+        } else {
+            "checks need"
+        };
+        writeln!(out, "{need_root} {checks} root: run again with sudo.")?;
+    }
+
+    for (prefix, heading) in GROUPS {
+        let shown: Vec<&CheckEntry> = report
             .checks
             .iter()
-            .filter(|c| c.status == status)
+            .filter(|c| c.id.starts_with(prefix) && (all || !needs_root(c)))
             .collect();
-        if checks.is_empty() {
+        if shown.is_empty() {
             continue;
         }
-        writeln!(out, "\n{heading} ({})", checks.len())?;
-        for check in checks {
-            writeln!(out, "  {}  {}", check.id, check.title)?;
-            // Passing checks take one line unless every detail was asked for
-            if status == Status::Pass && !all {
-                continue;
+        writeln!(out, "\n{}", paint(term::BOLD, heading))?;
+        for (status, label, code, _) in STATUSES {
+            for check in shown.iter().filter(|c| c.status == status) {
+                let label = paint(code, &format!("{label:<7}"));
+                writeln!(out, "  {label}  {}  {}", check.id, check.title)?;
+                // Passing checks take one line unless every detail was asked for
+                if status != Status::Pass || all {
+                    write_details(&mut out, check, all, color)?;
+                }
             }
-            writeln!(out, "      Found:    {}", clean(&check.found))?;
-            if check.expected != "reported only" {
-                let label = if status == Status::Info {
-                    "Guide:   "
-                } else {
-                    "Expected:"
-                };
-                writeln!(out, "      {label} {}", check.expected)?;
-            }
-            let shown = if all { check.items.len() } else { MAX_ITEMS };
-            for item in check.items.iter().take(shown) {
-                writeln!(out, "      - {}", clean(item))?;
-            }
-            if check.items.len() > shown {
-                writeln!(
-                    out,
-                    "      ... and {} more (use --all)",
-                    check.items.len() - shown
-                )?;
-            }
-            writeln!(out, "      Rules:    {}", check.rules.join(", "))?;
         }
     }
 
     if all {
-        writeln!(out, "\nAll rules ({})", report.rules.len())?;
+        let heading = format!("All rules ({})", report.rules.len());
+        writeln!(out, "\n{}", paint(term::BOLD, &heading))?;
         for rule in &report.rules {
             writeln!(
                 out,
@@ -312,12 +337,13 @@ pub fn to_text(report: &Report, all: bool) -> Result<String> {
                 rule.title
             )?;
             if !rule.note.is_empty() {
-                writeln!(out, "      {}", rule.note)?;
+                writeln!(out, "      {}", paint(term::DIM, &rule.note))?;
             }
         }
     }
 
-    writeln!(out, "\nRules by result ({})", report.rules.len())?;
+    let heading = format!("Rules by result ({})", report.rules.len());
+    writeln!(out, "\n{}", paint(term::BOLD, &heading))?;
     for result in RuleResult::ALL {
         let count = report.rules.iter().filter(|r| r.result == result).count();
         writeln!(
@@ -328,13 +354,39 @@ pub fn to_text(report: &Report, all: bool) -> Result<String> {
         )?;
     }
     writeln!(out, "\n{}", report.notice)?;
-    if !report.running_as_root {
-        writeln!(
-            out,
-            "Some checks need root: run the report again with sudo."
-        )?;
-    }
     Ok(out)
+}
+
+fn write_details(out: &mut String, check: &CheckEntry, all: bool, color: bool) -> Result<()> {
+    const INDENT: &str = "           ";
+    let found = clean(&check.found);
+    if check.expected == "reported only" {
+        writeln!(out, "{INDENT}{found}")?;
+    } else {
+        let label = if check.status == Status::Info {
+            "guide"
+        } else {
+            "expected"
+        };
+        writeln!(out, "{INDENT}{found} ({label}: {})", check.expected)?;
+    }
+    let shown = if all { check.items.len() } else { MAX_ITEMS };
+    for item in check.items.iter().take(shown) {
+        writeln!(out, "{INDENT}- {}", clean(item))?;
+    }
+    if check.items.len() > shown {
+        let more = check.items.len() - shown;
+        writeln!(out, "{INDENT}... and {more} more (use --all)")?;
+    }
+    if all || check.status == Status::Fail {
+        let rules = format!("Rules: {}", check.rules.join(", "));
+        writeln!(out, "{INDENT}{}", term::paint(color, term::DIM, &rules))?;
+    }
+    Ok(())
+}
+
+fn needs_root(check: &CheckEntry) -> bool {
+    check.status == Status::NotChecked && check.found == REQUIRES_ROOT
 }
 
 /// File names come from the server: control characters must not reach the terminal.
