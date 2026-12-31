@@ -1,5 +1,6 @@
 mod catalog;
 mod checks;
+mod confirm;
 mod engine;
 mod generation;
 mod host;
@@ -15,6 +16,9 @@ use catalog::Source;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
+
+/// Not in the usual PATH, so messages show the full command.
+const PROGRAM: &str = "sudo /usr/libexec/monknux/monknux-harden";
 
 /// Check a Monknux OS server against rules from ANSSI BP-028 and the Ubuntu 24.04 STIG.
 ///
@@ -48,10 +52,16 @@ enum Command {
     /// Apply a level, after showing the changes
     Apply {
         level: Level,
-        /// Do not ask before applying
+        /// Seconds to confirm the change from a new connection, or it is undone
+        #[arg(long, value_name = "SECONDS", default_value_t = 120,
+              value_parser = clap::value_parser!(u64).range(10..=3600))]
+        confirm: u64,
+        /// Do not ask before applying. The change must still be confirmed afterwards
         #[arg(long)]
         yes: bool,
     },
+    /// Keep the last change. Run it from a new SSH connection
+    Confirm,
     /// Show whether the applied settings are still in place
     ///
     /// Exit status: 0 if they are, 1 on error, 2 on wrong usage, 3 if anything is different.
@@ -61,6 +71,12 @@ enum Command {
         /// Discard edits made by hand to the files of this program
         #[arg(long)]
         force: bool,
+    },
+    /// Used by the timer and at boot: undoes a change that was not confirmed
+    #[command(hide = true)]
+    Rollback {
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -108,7 +124,7 @@ fn run() -> Result<ExitCode> {
             print(if !plan.is_complete() {
                 "\nSome settings need root: run again with sudo.\n"
             } else if plan.has_changes() {
-                "\nNothing was changed. To apply: monknux-harden apply reinforced\n"
+                "\nNothing was changed by this command.\n"
             } else {
                 "\nNothing to change.\n"
             })?;
@@ -116,22 +132,50 @@ fn run() -> Result<ExitCode> {
         }
         Command::Apply {
             level: Level::Reinforced,
+            confirm: seconds,
             yes,
         } => {
             require_root(&host)?;
             let store = generation::Store::open(&host)?;
+            engine::check_pending(&host)?;
             let plan = engine::Plan::new(&host)?;
             print(&plan.to_text(color)?)?;
             if !plan.has_changes() {
                 print("\nNothing to change.\n")?;
                 return Ok(ExitCode::SUCCESS);
             }
-            if !yes && !confirm("\nApply these changes? [y/N] ")? {
+            if !yes && !ask("\nApply these changes? [y/N] ")? {
                 print("Nothing was changed.\n")?;
                 return Ok(ExitCode::FAILURE);
             }
-            engine::apply(&host, &store, &plan)?;
-            print("\nApplied. To go back: monknux-harden undo\n")?;
+            engine::apply(&host, &store, &plan, &confirm::Systemd, seconds)?;
+            print(&format!(
+                "\nApplied, but not confirmed. It will be undone in {seconds} s, or if the server restarts.\n\
+                 To keep it, open a NEW SSH connection and run:\n  {PROGRAM} confirm\n\
+                 To go back now:\n  {PROGRAM} undo\n"
+            ))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Confirm => {
+            require_root(&host)?;
+            let store = generation::Store::open(&host)?;
+            print(if engine::confirm(&host, &store, &confirm::Systemd)? {
+                "Confirmed: the change stays in place.\n"
+            } else {
+                "Nothing is waiting for confirmation.\n"
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rollback { token } => {
+            require_root(&host)?;
+            let store = generation::Store::wait(&host)?;
+            print(
+                if engine::rollback(&host, &store, &confirm::Systemd, token.as_deref())? {
+                    "The change was not confirmed, so it was undone.\n"
+                } else {
+                    "Nothing to undo.\n"
+                },
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Status => {
@@ -143,7 +187,7 @@ fn run() -> Result<ExitCode> {
         Command::Undo { force } => {
             require_root(&host)?;
             let store = generation::Store::open(&host)?;
-            print(if engine::undo(&host, &store, force)? {
+            print(if engine::undo(&host, &store, &confirm::Systemd, force)? {
                 "The last change was undone.\n"
             } else {
                 "Nothing to undo.\n"
@@ -172,7 +216,7 @@ fn require_root(host: &host::Host) -> Result<()> {
     Ok(())
 }
 
-fn confirm(question: &str) -> Result<bool> {
+fn ask(question: &str) -> Result<bool> {
     if !io::stdin().is_terminal() {
         bail!("there is no terminal to confirm the changes: use --yes to apply them");
     }

@@ -121,28 +121,69 @@ kernel() { sudo sysctl -a 2>/dev/null | grep -E '^(kernel\.(kptr|sysrq|perf_even
 same() { diff "$1" "$2" || { echo "$3"; exit 1; }; }
 EOF
 
-guest_test "apply and undo failed" <<'EOF'
-etc > /tmp/etc.before; kernel > /tmp/kernel.before
-sudo "$HARDEN" plan reinforced
-etc > /tmp/etc.now; same /tmp/etc.before /tmp/etc.now "plan changed /etc"
-if sudo "$HARDEN" apply reinforced < /dev/null; then echo "applied without confirmation"; exit 1; fi
-sudo "$HARDEN" apply reinforced --yes
-sudo "$HARDEN" status
-sudo "$HARDEN" apply reinforced --yes | grep -q '^Nothing to change' || { echo "the second apply changed something"; exit 1; }
-sudo "$HARDEN" undo
-etc > /tmp/etc.now; same /tmp/etc.before /tmp/etc.now "undo left changes in /etc"
-kernel > /tmp/kernel.now; same /tmp/kernel.before /tmp/kernel.now "undo left kernel settings changed"
-sudo "$HARDEN" apply reinforced --yes > /dev/null
-cp /tmp/kernel.before ~/kernel.before
+restart() {
+    local boot
+    boot="$(guest cat /proc/sys/kernel/random/boot_id)"
+    guest 'sudo systemctl reboot' || true
+    wait_ssh "$boot"
+}
+cat >> "$TMP/functions.sh" <<'EOF'
+is_original() {
+    etc > /tmp/etc.now; same ~/etc.before /tmp/etc.now "$1 left changes in /etc"
+    kernel > /tmp/kernel.now; same ~/kernel.before /tmp/kernel.now "$1 left kernel settings changed"
+    if sudo test -e /var/lib/monknux/harden/pending.json; then echo "$1 left a pending change"; exit 1; fi
+    if systemctl is-active -q monknux-harden-confirm.timer; then echo "$1 left the timer"; exit 1; fi
+    if systemctl is-enabled -q monknux-harden-rollback.service; then echo "$1 left the boot service"; exit 1; fi
+}
 EOF
 
-BOOT="$(guest cat /proc/sys/kernel/random/boot_id)"
-guest 'sudo systemctl reboot' || true
-wait_ssh "$BOOT"
+guest_test "apply, undo, and the timer failed" <<'EOF'
+etc > ~/etc.before; kernel > ~/kernel.before
+sudo "$HARDEN" plan reinforced
+is_original plan
+if sudo "$HARDEN" apply reinforced < /dev/null; then echo "applied without an answer"; exit 1; fi
+is_original "a refused apply"
+sudo "$HARDEN" apply reinforced --yes
+sudo "$HARDEN" status
+if sudo "$HARDEN" confirm; then echo "confirmed from the same session"; exit 1; fi
+sudo "$HARDEN" undo
+is_original undo
+sudo "$HARDEN" apply reinforced --yes --confirm 10 > /dev/null
+kernel > /tmp/kernel.now
+if cmp -s ~/kernel.before /tmp/kernel.now; then echo "nothing was applied"; exit 1; fi
+for _ in $(seq 25); do
+    sudo test -e /var/lib/monknux/harden/pending.json || break
+    sleep 1
+done
+sleep 1
+is_original "the timer"
+sudo "$HARDEN" apply reinforced --yes --confirm 3600 > /dev/null
+EOF
+
+restart
+guest_test "a restart did not undo the change" <<'EOF'
+sudo journalctl -b -u monknux-harden-rollback -o cat --no-pager
+if sudo journalctl -b -o cat --no-pager | grep -i 'ordering cycle'; then exit 1; fi
+if sudo test -e /etc/sysctl.d/99-monknux-zz-harden.conf; then echo "the file is still there"; exit 1; fi
+systemctl is-system-running --wait > /dev/null || true
+kernel > /tmp/kernel.now; same ~/kernel.before /tmp/kernel.now "the restart left kernel settings changed"
+if systemctl is-enabled -q monknux-harden-rollback.service; then echo "the boot service is still enabled"; exit 1; fi
+# Files in /etc may change at boot for other reasons
+etc > ~/etc.before
+sudo "$HARDEN" apply reinforced --yes > /dev/null
+EOF
+
+guest_test "a new connection could not confirm" <<'EOF'
+sudo "$HARDEN" confirm
+sudo "$HARDEN" status
+sudo "$HARDEN" apply reinforced --yes | grep -q '^Nothing to change' || { echo "the second apply changed something"; exit 1; }
+EOF
+
+restart
 guest_test "the level did not survive a restart" <<'EOF'
 systemctl is-system-running --wait > /dev/null || true
 sudo "$HARDEN" status
 sudo "$HARDEN" undo
 kernel > /tmp/kernel.now; same ~/kernel.before /tmp/kernel.now "undo after a restart left kernel settings changed"
 EOF
-echo "OK: $NAME apply, undo, and restart"
+echo "OK: $NAME apply, confirm, undo, timer, and restart"
