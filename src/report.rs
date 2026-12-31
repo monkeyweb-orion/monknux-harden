@@ -8,7 +8,7 @@ use std::fmt::Write;
 use crate::catalog::{Catalog, Decision, Source};
 use crate::checks::{CHECKS, Outcome, REQUIRES_ROOT, Status};
 use crate::host::Host;
-use crate::term;
+use crate::term::{self, clean};
 
 pub const NOTICE: &str =
     "This is not a certification, and does not claim STIG or ANSSI compliance.";
@@ -387,13 +387,6 @@ fn write_details(out: &mut String, check: &CheckEntry, all: bool, color: bool) -
 
 fn needs_root(check: &CheckEntry) -> bool {
     check.status == Status::NotChecked && check.found == REQUIRES_ROOT
-}
-
-/// File names come from the server: control characters must not reach the terminal.
-fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
 }
 
 #[cfg(test)]
