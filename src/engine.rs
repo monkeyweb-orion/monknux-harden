@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use std::fmt::Write;
 
+use crate::confirm::{self, Pending, Phase, Watchdog};
 use crate::generation::{self, Content, Generation, SavedFile, Store};
 use crate::host::Host;
 use crate::sysctl::{self, SETTINGS, State, Value};
@@ -100,16 +101,32 @@ impl Plan {
     }
 }
 
-/// Applies the plan. If any step fails, puts back what was there before.
-pub fn apply(host: &Host, store: &Store, plan: &Plan) -> Result<()> {
-    if !plan.is_complete() {
-        bail!("some settings could not be read, so nothing was changed");
+/// Fails if an earlier change, of this program or of the firewall, is still pending.
+pub fn check_pending(host: &Host) -> Result<()> {
+    if Pending::load(host)?.is_some() {
+        bail!("the last change is waiting for confirmation: run confirm or undo first");
     }
     if host.path(FIREWALL_PENDING).exists() {
         bail!(
             "a firewall change is waiting for confirmation: run `sudo monknuxctl fw confirm` \
              or wait until it is undone"
         );
+    }
+    Ok(())
+}
+
+/// Applies the plan, to be undone in `seconds` unless it is confirmed.
+/// If any step fails, puts back what was there before.
+pub fn apply(
+    host: &Host,
+    store: &Store,
+    plan: &Plan,
+    watchdog: &impl Watchdog,
+    seconds: u64,
+) -> Result<()> {
+    check_pending(host)?;
+    if !plan.is_complete() {
+        bail!("some settings could not be read, so nothing was changed");
     }
     let saved = Generation::new(
         vec![SavedFile {
@@ -120,9 +137,18 @@ pub fn apply(host: &Host, store: &Store, plan: &Plan) -> Result<()> {
         plan.values().cloned().collect(),
     );
     let number = store.last()?.map_or(1, |(n, _)| n + 1);
+    let pending = Pending::new(host, number, seconds)?;
     store.save(number, &saved)?;
-    if let Err(e) = write_all(host, &saved) {
-        return Err(match restore(host, store, number, &saved) {
+    // The way back is ready before anything changes
+    let applied = pending
+        .save(host)
+        .and_then(|()| watchdog.start(seconds, &pending.token))
+        .and_then(|()| write_all(host, &saved));
+    if let Err(e) = applied {
+        let undone = restore(host, store, number, &saved).and_then(|()| confirm::clear(host));
+        // Without the pending file, a timer that is still there does nothing
+        let _ = watchdog.stop();
+        return Err(match undone {
             Ok(()) => e.context("nothing was changed: the settings could not be applied"),
             Err(undo) => e.context(format!(
                 "the settings were only applied in part, and could not be put back ({undo:#}); \
@@ -153,9 +179,66 @@ fn restore(host: &Host, store: &Store, number: u32, saved: &Generation) -> Resul
     store.remove(number)
 }
 
-/// Undoes the last change. Returns false if there is nothing to undo.
-pub fn undo(host: &Host, store: &Store, force: bool) -> Result<bool> {
+/// Keeps the pending change. Returns false if there is none.
+pub fn confirm(host: &Host, _store: &Store, watchdog: &impl Watchdog) -> Result<bool> {
+    let Some(pending) = Pending::load(host)? else {
+        return Ok(false);
+    };
+    if matches!(pending.phase(host)?, Phase::Expired) {
+        bail!("the time to confirm is over: run undo to go back, and then apply again");
+    }
+    if pending.is_same_session(host) {
+        bail!(
+            "this is the session that applied the change, which stays open even if new ones are \
+             refused. Open a new SSH connection, outside tmux or screen, and run confirm there"
+        );
+    }
+    confirm::clear(host)?;
+    watchdog
+        .stop()
+        .context("the change was confirmed, but the timer was not removed")?;
+    Ok(true)
+}
+
+/// Undoes a change that was not confirmed: from the timer, with its token, or at boot.
+/// Returns false if there is nothing to undo.
+pub fn rollback(
+    host: &Host,
+    store: &Store,
+    watchdog: &impl Watchdog,
+    token: Option<&str>,
+) -> Result<bool> {
+    let Some(pending) = Pending::load(host)? else {
+        return Ok(false);
+    };
+    let is_due = match token {
+        Some(token) => pending.token == token,
+        None => !pending.is_from_this_boot(host)?,
+    };
+    if !is_due {
+        return Ok(false);
+    }
+    // Missing if an earlier rollback stopped halfway, after everything was back
+    if let Some((number, saved)) = store.last()?
+        && number == pending.generation
+    {
+        restore(host, store, number, &saved).context("the change was not fully undone")?;
+    }
+    confirm::clear(host)?;
+    watchdog
+        .stop()
+        .context("the change was undone, but the timer was not removed")?;
+    Ok(true)
+}
+
+/// Undoes the last change, confirmed or not. Returns false if there is nothing to undo.
+pub fn undo(host: &Host, store: &Store, watchdog: &impl Watchdog, force: bool) -> Result<bool> {
+    let pending = Pending::load(host)?;
     let Some((number, saved)) = store.last()? else {
+        if pending.is_some() {
+            confirm::clear(host)?;
+            watchdog.stop()?;
+        }
         return Ok(false);
     };
     if !force {
@@ -173,6 +256,12 @@ pub fn undo(host: &Host, store: &Store, force: bool) -> Result<bool> {
         }
     }
     restore(host, store, number, &saved).context("the change was not fully undone")?;
+    if pending.is_some() {
+        confirm::clear(host)?;
+        watchdog
+            .stop()
+            .context("the change was undone, but the timer was not removed")?;
+    }
     Ok(true)
 }
 
@@ -247,6 +336,15 @@ pub fn status(host: &Host, store: &Store) -> Result<(String, bool)> {
          Saved changes: {number}\n",
         saved.version
     );
+    match Pending::load(host)?.map(|p| p.phase(host)).transpose()? {
+        None => {}
+        Some(Phase::Waiting(left)) => {
+            out += &format!("Not confirmed yet: it will be undone in {left} s.\n");
+        }
+        Some(Phase::Expired) => {
+            drift.push("the change was not confirmed in time, and was not undone".to_string());
+        }
+    }
     if drift.is_empty() {
         out += "Everything is as it was applied.\n";
     } else {

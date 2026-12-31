@@ -54,7 +54,24 @@ pub struct Store {
 }
 
 impl Store {
+    /// Fails at once if another command is running.
     pub fn open(host: &Host) -> Result<Store> {
+        let (dir, lock) = Store::prepare(host)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Store { dir, _lock: lock }),
+            Err(TryLockError::WouldBlock) => bail!("another monknux-harden command is running"),
+            Err(TryLockError::Error(e)) => Err(e).context("cannot lock the saved changes"),
+        }
+    }
+
+    /// For the automatic rollback, which must not be skipped because of another command.
+    pub fn wait(host: &Host) -> Result<Store> {
+        let (dir, lock) = Store::prepare(host)?;
+        lock.lock().context("cannot lock the saved changes")?;
+        Ok(Store { dir, _lock: lock })
+    }
+
+    fn prepare(host: &Host) -> Result<(PathBuf, File)> {
         let base = host.path(DIR);
         // The parent belongs to Monknux OS, and keeps the usual mode if it is created here
         if let Some(parent) = base.parent() {
@@ -72,11 +89,7 @@ impl Store {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Store { dir, _lock: lock }),
-            Err(TryLockError::WouldBlock) => bail!("another monknux-harden command is running"),
-            Err(TryLockError::Error(e)) => Err(e).context("cannot lock the saved changes"),
-        }
+        Ok((dir, lock))
     }
 
     fn path(&self, number: u32) -> PathBuf {

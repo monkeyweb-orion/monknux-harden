@@ -26,6 +26,8 @@ trap 'rm -rf "$STAGE"' EXIT
 DOC="$STAGE/usr/share/doc/$PKG"
 install -d "$DOC" "$STAGE/DEBIAN"
 install -Dm755 "$BIN" "$STAGE/usr/libexec/monknux/$PKG"
+install -Dm644 packaging/systemd/monknux-harden-rollback.service \
+    "$STAGE/usr/lib/systemd/system/monknux-harden-rollback.service"
 install -m644 LICENSE "$DOC/copyright"
 install -m644 THIRD-PARTY-LICENSES.md "$DOC/THIRD-PARTY-LICENSES.md"
 gzip -9nc CHANGELOG.md > "$DOC/changelog.gz"
@@ -50,6 +52,7 @@ EOF
 
 find "$STAGE" -type d -exec chmod 755 {} +
 find "$STAGE/usr/share" "$STAGE/DEBIAN" -type f -exec chmod 644 {} +
+install -m755 packaging/prerm "$STAGE/DEBIAN/prerm"
 find "$STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
 mkdir -p dist

@@ -1,11 +1,49 @@
 use super::*;
 use crate::test_folder::Folder;
+use std::cell::RefCell;
 use std::fs;
 
 const ETC: &str = "etc/sysctl.d/99-monknux-zz-harden.conf";
 
+// These tests wait for the lock: when another test starts a program, the new process holds a copy
+// of it for an instant.
+
+/// Token of the timer that is running, if any.
+#[derive(Default)]
+struct FakeTimer {
+    token: RefCell<Option<String>>,
+    broken: bool,
+}
+
+impl Watchdog for FakeTimer {
+    fn start(&self, _seconds: u64, token: &str) -> Result<()> {
+        if self.broken {
+            bail!("no systemd");
+        }
+        *self.token.borrow_mut() = Some(token.to_string());
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<()> {
+        *self.token.borrow_mut() = None;
+        Ok(())
+    }
+}
+
+fn set_boot(folder: &Folder, id: &str, uptime: &str) {
+    folder.write("proc/sys/kernel/random/boot_id", id, 0o644);
+    folder.write("proc/uptime", uptime, 0o644);
+}
+
+fn set_session(folder: &Folder, id: &str) {
+    folder.write("proc/self/sessionid", id, 0o644);
+}
+
 fn server() -> Folder {
     let folder = Folder::new();
+    set_boot(&folder, "boot-1", "1000.50 900.00");
+    folder.write("proc/sys/kernel/random/uuid", "token-1", 0o644);
+    set_session(&folder, "7");
     for (path, value) in [
         ("kernel/kptr_restrict", "1"),
         ("kernel/sysrq", "438"),
@@ -54,19 +92,42 @@ fn snapshot(folder: &Folder) -> Vec<(String, String)> {
     found
 }
 
-fn apply_now(folder: &Folder) -> Result<()> {
+/// Applies without confirming.
+fn try_now(folder: &Folder, timer: &FakeTimer) -> Result<()> {
     let host = folder.host();
-    apply(&host, &Store::open(&host)?, &Plan::new(&host)?)
+    apply(&host, &Store::wait(&host)?, &Plan::new(&host)?, timer, 60)
+}
+
+fn confirm_now(folder: &Folder, timer: &FakeTimer) -> Result<bool> {
+    let host = folder.host();
+    confirm(&host, &Store::wait(&host)?, timer)
+}
+
+fn rollback_now(folder: &Folder, timer: &FakeTimer, token: Option<&str>) -> bool {
+    let host = folder.host();
+    rollback(&host, &Store::wait(&host).unwrap(), timer, token).unwrap()
+}
+
+/// Applies, and confirms from another session.
+fn apply_now(folder: &Folder) -> Result<()> {
+    let timer = FakeTimer::default();
+    set_session(folder, "7");
+    try_now(folder, &timer)?;
+    set_session(folder, "8");
+    assert!(confirm_now(folder, &timer)?);
+    set_session(folder, "7");
+    assert!(timer.token.borrow().is_none());
+    Ok(())
 }
 
 fn undo_now(folder: &Folder, force: bool) -> Result<bool> {
     let host = folder.host();
-    undo(&host, &Store::open(&host)?, force)
+    undo(&host, &Store::wait(&host)?, &FakeTimer::default(), force)
 }
 
 fn is_as_applied(folder: &Folder) -> bool {
     let host = folder.host();
-    status(&host, &Store::open(&host).unwrap()).unwrap().1
+    status(&host, &Store::wait(&host).unwrap()).unwrap().1
 }
 
 #[test]
@@ -142,8 +203,11 @@ fn a_failed_apply_puts_everything_back() {
         before: 0,
         after: 1,
     }]));
-    let store = Store::open(&host).unwrap();
-    assert!(apply(&host, &store, &plan).is_err());
+    let store = Store::wait(&host).unwrap();
+    let timer = FakeTimer::default();
+    assert!(apply(&host, &store, &plan, &timer, 60).is_err());
+    assert!(timer.token.borrow().is_none());
+    assert!(Pending::load(&host).unwrap().is_none());
     assert!(store.last().unwrap().is_none());
     assert_eq!(snapshot(&folder), before);
 }
@@ -218,4 +282,105 @@ fn a_restored_file_without_saved_state_is_reported() {
     assert!(is_as_applied(&folder));
     folder.write(ETC, "kernel.sysrq = 0\n", 0o644);
     assert!(!is_as_applied(&folder));
+}
+
+#[test]
+fn without_confirmation_the_timer_puts_everything_back() {
+    let folder = server();
+    let before = snapshot(&folder);
+    let timer = FakeTimer::default();
+    try_now(&folder, &timer).unwrap();
+    assert_eq!(timer.token.borrow().as_deref(), Some("token-1"));
+    // Even if the file was edited meanwhile
+    folder.write(ETC, "kernel.sysrq = 1\n", 0o644);
+    // Neither an old timer nor the boot service undoes a change that is still waiting
+    assert!(!rollback_now(&folder, &timer, Some("token-0")));
+    assert!(!rollback_now(&folder, &timer, None));
+    assert!(rollback_now(&folder, &timer, Some("token-1")));
+    assert_eq!(snapshot(&folder), before);
+    assert!(timer.token.borrow().is_none());
+    assert!(!rollback_now(&folder, &timer, Some("token-1")));
+}
+
+#[test]
+fn a_restart_without_confirmation_undoes_the_change() {
+    let folder = server();
+    let timer = FakeTimer::default();
+    try_now(&folder, &timer).unwrap();
+    set_boot(&folder, "boot-2", "3.00 1.00");
+    set_session(&folder, "1");
+    assert!(confirm_now(&folder, &timer).is_err());
+    assert!(rollback_now(&folder, &timer, None));
+    assert!(!folder.0.join(ETC).exists());
+    assert!(is_as_applied(&folder));
+}
+
+#[test]
+fn a_confirmed_change_is_not_undone() {
+    let folder = server();
+    apply_now(&folder).unwrap();
+    let timer = FakeTimer::default();
+    assert!(!rollback_now(&folder, &timer, Some("token-1")));
+    set_boot(&folder, "boot-2", "3.00 1.00");
+    assert!(!rollback_now(&folder, &timer, None));
+    assert!(folder.0.join(ETC).exists());
+    assert!(!confirm_now(&folder, &timer).unwrap());
+}
+
+#[test]
+fn an_interrupted_rollback_does_not_undo_an_older_change() {
+    let folder = server();
+    apply_now(&folder).unwrap();
+    folder.write("proc/sys/kernel/sysrq", "1", 0o644);
+    let timer = FakeTimer::default();
+    try_now(&folder, &timer).unwrap();
+    // As if the rollback had stopped after removing the saved generation
+    let host = folder.host();
+    Store::wait(&host).unwrap().remove(2).unwrap();
+    assert!(rollback_now(&folder, &timer, Some("token-1")));
+    assert_eq!(Store::wait(&host).unwrap().last().unwrap().unwrap().0, 1);
+    assert!(Pending::load(&host).unwrap().is_none());
+}
+
+#[test]
+fn only_a_new_session_confirms_and_only_in_time() {
+    let folder = server();
+    let timer = FakeTimer::default();
+    try_now(&folder, &timer).unwrap();
+    let error = confirm_now(&folder, &timer).unwrap_err().to_string();
+    assert!(error.contains("new SSH connection"), "{error}");
+    set_session(&folder, "8");
+    set_boot(&folder, "boot-1", "1060.00 900.00");
+    assert!(confirm_now(&folder, &timer).is_err());
+    assert!(!is_as_applied(&folder));
+    set_boot(&folder, "boot-1", "1059.00 900.00");
+    assert!(confirm_now(&folder, &timer).unwrap());
+    assert!(is_as_applied(&folder));
+}
+
+#[test]
+fn a_pending_change_can_be_undone_but_not_replaced() {
+    let folder = server();
+    let before = snapshot(&folder);
+    let timer = FakeTimer::default();
+    try_now(&folder, &timer).unwrap();
+    assert!(try_now(&folder, &timer).is_err());
+    let host = folder.host();
+    assert!(undo(&host, &Store::wait(&host).unwrap(), &timer, false).unwrap());
+    assert_eq!(snapshot(&folder), before);
+    assert!(timer.token.borrow().is_none());
+    assert!(Pending::load(&host).unwrap().is_none());
+}
+
+#[test]
+fn nothing_is_applied_without_a_timer() {
+    let folder = server();
+    let before = snapshot(&folder);
+    let timer = FakeTimer {
+        broken: true,
+        ..FakeTimer::default()
+    };
+    assert!(try_now(&folder, &timer).is_err());
+    assert_eq!(snapshot(&folder), before);
+    assert!(Pending::load(&folder.host()).unwrap().is_none());
 }

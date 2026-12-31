@@ -38,10 +38,12 @@ Not in `0.1`. For now it only covers kernel settings.
 ```bash
 sudo /usr/libexec/monknux/monknux-harden plan reinforced    # shows the changes, without applying them
 sudo /usr/libexec/monknux/monknux-harden apply reinforced
+sudo /usr/libexec/monknux/monknux-harden confirm            # from a new SSH connection
 sudo /usr/libexec/monknux/monknux-harden status             # exit status 3 if anything is different
 sudo /usr/libexec/monknux/monknux-harden undo
 ```
 
+- A change must be confirmed within 120 seconds (`--confirm SECONDS`), from a **new** SSH connection: the one that applied it stays open even if new ones are refused. Otherwise it is undone, also if the server restarts first.
 - It writes its own file, `/etc/sysctl.d/99-monknux-zz-harden.conf`, and never edits yours.
 - A setting that is already stricter is kept.
 - What was there before is saved in `/var/lib/monknux/harden`. `undo` puts back the last change.
