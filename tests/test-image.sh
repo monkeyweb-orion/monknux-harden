@@ -190,6 +190,22 @@ sudo grep -qx 'Defaults use_pty' /etc/sudoers.d/10-monknux-harden
 sudo "$HARDEN" apply reinforced --yes | grep -q '^Nothing to change' || { echo "the second apply changed something"; exit 1; }
 EOF
 
+# Every setting that was applied must pass in the report, and nothing that passed may fail
+guest "sudo /usr/libexec/monknux/monknux-harden report --json || [ \$? = 3 ]" > "$TMP/after.json"
+python3 - "$TMP/root.json" "$TMP/after.json" <<'EOF' || fail "the report does not match what was applied"
+import json, sys
+before, after = ({c["id"]: c for c in json.load(open(p))["checks"]} for p in sys.argv[1:3])
+applied = ["MNX-SUD-003"] + ["MNX-SSH-%03d" % n for n in range(4, 9)]
+applied += ["MNX-KRN-%03d" % n for n in (7, 8, 9, 11, 12, 14, 15, 18)]
+bad = [(i, after[i]["found"]) for i in applied if after[i]["status"] != "pass"]
+bad += [(i, c["found"]) for i, c in after.items() if c["status"] == "fail" and before[i]["status"] != "fail"]
+assert not bad, bad
+fixed = [i for i in after if before[i]["status"] == "fail" and after[i]["status"] == "pass"]
+assert "MNX-SSH-006" in fixed, fixed
+print("OK: fixed by the level:", *fixed)
+print("Still failing:", *(i for i, c in after.items() if c["status"] == "fail"))
+EOF
+
 # The running service, and not only the files. The same key would open root otherwise
 guest 'sudo install -d -m 700 /root/.ssh && sudo cp ~/.ssh/authorized_keys /root/.ssh/authorized_keys'
 root_login() { ssh "${OPTIONS[@]}" -p "$PORT" root@127.0.0.1 true 2>/dev/null; }

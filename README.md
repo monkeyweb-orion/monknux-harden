@@ -57,13 +57,18 @@ sudo /usr/libexec/monknux/monknux-harden undo
 |---|---|
 | Pass | The server meets the rule |
 | Fail | The server does not meet the rule |
-| For you to review | Depends on how you use the server. The report shows what it found, when there is a check for it |
+| For you to review | Depends on how you use the server, or is only partly checked: `--all` shows what was left out |
 | Not checked | The check could not run, or the rule belongs to a level planned for a later version |
 | Alternative | Monknux OS handles it in a different way |
 | Not applicable | About something the server does not have |
 | Not adopted | Left out on purpose |
 
-Version `0.1` checks the 51 rules of the Basic level. The Reinforced and Maximum levels come later.
+Version `0.1` checks the 51 rules of the Basic level. The development version also checks the 7 rules behind what `apply` changes:
+
+- Two can pass: `UBTU-24-200090` (SSH logs) and `UBTU-24-400110` (no root login). The second one also needs a locked root password, which `apply` does not change.
+- `R9`, `R12`, `R14`, `R39`, and `R79` can fail, but never pass, because some of their options are left out.
+
+The other rules of the Reinforced level, and the Maximum level, come later.
 
 ## Limits
 

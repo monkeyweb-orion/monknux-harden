@@ -236,3 +236,80 @@ fn repositories_that_skip_signatures() {
         true
     ));
 }
+
+#[test]
+fn every_setting_of_the_level_has_a_check() {
+    let folder = Folder::new();
+    folder.write("usr/sbin/sshd", "", 0o755);
+    let host = folder
+        .host()
+        .with_programs(std::rc::Rc::new(|_, _| Err("not here".to_string())));
+    let mut items = ssh::items(&host);
+    items.push(sudo::item(&host));
+    items.extend(
+        sysctl::SETTINGS
+            .iter()
+            .map(|s| s.item(&sysctl::State::Missing)),
+    );
+    assert_eq!(items.len(), 14);
+    for item in items {
+        let check = CHECKS
+            .iter()
+            .find(|c| c.expected.contains(&item.name))
+            .unwrap_or_else(|| panic!("no check for {}", item.name));
+        assert!(check.refs.contains(&item.rule), "{}", check.id);
+    }
+}
+
+#[test]
+fn settings_use_the_rules_of_apply() {
+    let folder = Folder::new();
+    let sysrq = |host: &Host| setting(host, "kernel.sysrq").unwrap();
+    assert_eq!(sysrq(&folder.host()).status, Status::NotApplicable);
+    folder.write("proc/sys/kernel/sysrq", "438\n", 0o644);
+    let found = sysrq(&folder.host());
+    assert_eq!(
+        (found.status, found.found.as_str()),
+        (Status::Fail, "kernel.sysrq = 438")
+    );
+    assert_eq!(
+        status(setting(&folder.host(), "PermitRootLogin")),
+        Status::NotApplicable
+    );
+    folder.write("usr/sbin/sshd", "", 0o755);
+    let host = folder.host().with_programs(std::rc::Rc::new(|_, _| {
+        Ok("permitrootlogin without-password\nmaxauthtries 2\n".to_string())
+    }));
+    let found = setting(&host, "PermitRootLogin").unwrap();
+    assert_eq!(
+        (found.status, found.found.as_str()),
+        (Status::Fail, "PermitRootLogin without-password")
+    );
+    assert_eq!(status(setting(&host, "MaxAuthTries")), Status::Pass);
+    assert!(setting(&host, "LogLevel").is_err());
+}
+
+#[test]
+fn one_interface_is_enough_to_fail() {
+    let folder = Folder::new();
+    let name = "net.ipv4.conf.*.secure_redirects";
+    for (interface, value) in [("all", "0"), ("default", "0"), ("eth0", "1")] {
+        let path = format!("proc/sys/net/ipv4/conf/{interface}/secure_redirects");
+        folder.write(&path, value, 0o644);
+    }
+    assert_eq!(status(setting(&folder.host(), name)), Status::Fail);
+    folder.write("proc/sys/net/ipv4/conf/eth0/secure_redirects", "0", 0o644);
+    assert_eq!(status(setting(&folder.host(), name)), Status::Pass);
+}
+
+#[test]
+fn root_needs_a_locked_password() {
+    assert_eq!(
+        status(root_password("a:x:1\nroot:*:1::::::\n")),
+        Status::Pass
+    );
+    assert_eq!(status(root_password("root:!$y$x:1::::::\n")), Status::Pass);
+    assert_eq!(status(root_password("root:$y$x:1::::::\n")), Status::Fail);
+    assert_eq!(status(root_password("root::1::::::\n")), Status::Fail);
+    assert!(root_password("bob:x:1\n").is_err());
+}

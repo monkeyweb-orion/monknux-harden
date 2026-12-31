@@ -8,6 +8,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::host::Host;
+use crate::item::{Item, State};
+use crate::{ssh, sudo, sysctl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -108,16 +110,41 @@ macro_rules! check {
 pub const CHECKS: &[Check] = &[
     // Kernel
     check!("MNX-KRN-001", "ptrace is restricted", "kernel.yama.ptrace_scope >= 1", ["R11"],
-        |h| sysctl(h, "kernel/yama/ptrace_scope", |v| v >= 1)),
-    check!("MNX-KRN-002", "Kernel log is restricted", "kernel.dmesg_restrict = 1", ["UBTU-24-600140"],
-        |h| sysctl(h, "kernel/dmesg_restrict", |v| v == 1)),
-    check!("MNX-KRN-003", "TCP syncookies are on", "net.ipv4.tcp_syncookies = 1", ["UBTU-24-600190"],
-        |h| sysctl(h, "net/ipv4/tcp_syncookies", |v| v == 1)),
-    check!("MNX-KRN-004", "Address space is randomized", "kernel.randomize_va_space = 2", ["UBTU-24-700310"],
-        |h| sysctl(h, "kernel/randomize_va_space", |v| v == 2)),
+        |h| kernel_value(h, "kernel/yama/ptrace_scope", |v| v >= 1)),
+    check!("MNX-KRN-002", "Kernel log is restricted", "kernel.dmesg_restrict = 1", ["R9", "UBTU-24-600140"],
+        |h| kernel_value(h, "kernel/dmesg_restrict", |v| v == 1)),
+    check!("MNX-KRN-003", "TCP syncookies are on", "net.ipv4.tcp_syncookies = 1", ["R12", "UBTU-24-600190"],
+        |h| kernel_value(h, "net/ipv4/tcp_syncookies", |v| v == 1)),
+    check!("MNX-KRN-004", "Address space is randomized", "kernel.randomize_va_space = 2", ["R9", "UBTU-24-700310"],
+        |h| kernel_value(h, "kernel/randomize_va_space", |v| v == 2)),
     check!("MNX-KRN-005", "Memory can be marked non-executable", "processor support for NX", ["UBTU-24-700300"],
         |h| non_executable_memory(&h.read("/proc/cpuinfo")?, std::env::consts::ARCH)),
     check!("MNX-KRN-006", "Secure Boot", "reported only", ["R1", "R2", "R3"], secure_boot),
+    check!("MNX-KRN-007", "Kernel addresses are hidden", "kernel.kptr_restrict = 2", ["R9"],
+        |h| setting(h, "kernel.kptr_restrict")),
+    check!("MNX-KRN-008", "SysRq keys are off", "kernel.sysrq = 0", ["R9"],
+        |h| setting(h, "kernel.sysrq")),
+    check!("MNX-KRN-009", "Performance monitoring is limited", "kernel.perf_event_paranoid >= 2", ["R9"],
+        |h| setting(h, "kernel.perf_event_paranoid")),
+    check!("MNX-KRN-010", "BPF is limited to privileged users", "kernel.unprivileged_bpf_disabled >= 1", ["R9"],
+        |h| kernel_value(h, "kernel/unprivileged_bpf_disabled", |v| v >= 1)),
+    check!(root "MNX-KRN-011", "The BPF compiler is protected", "net.core.bpf_jit_harden = 2", ["R12"],
+        |h| setting(h, "net.core.bpf_jit_harden")),
+    check!("MNX-KRN-012", "ICMP redirects from gateways are ignored", "net.ipv4.conf.*.secure_redirects = 0", ["R12"],
+        |h| setting(h, "net.ipv4.conf.*.secure_redirects")),
+    check!("MNX-KRN-013", "Other IPv4 redirects and source routes are off",
+        "accept_redirects, send_redirects, and accept_source_route = 0", ["R12"],
+        |h| all_zero(h, IPV4_ROUTES)),
+    check!(root "MNX-KRN-014", "Named pipes in shared folders are protected", "fs.protected_fifos = 2", ["R14"],
+        |h| setting(h, "fs.protected_fifos")),
+    check!(root "MNX-KRN-015", "Files in shared folders are protected", "fs.protected_regular = 2", ["R14"],
+        |h| setting(h, "fs.protected_regular")),
+    check!(root "MNX-KRN-016", "Symbolic links in shared folders are protected", "fs.protected_symlinks = 1", ["R14"],
+        |h| kernel_value(h, "fs/protected_symlinks", |v| v == 1)),
+    check!(root "MNX-KRN-017", "Hard links are protected", "fs.protected_hardlinks = 1", ["R14"],
+        |h| kernel_value(h, "fs/protected_hardlinks", |v| v == 1)),
+    check!("MNX-KRN-018", "Privileged programs leave no memory dumps", "fs.suid_dumpable = 0", ["R14"],
+        |h| setting(h, "fs.suid_dumpable")),
 
     // Mandatory access control
     check!("MNX-MAC-001", "AppArmor is installed and enabled", "apparmor installed, active in the kernel, service enabled",
@@ -154,6 +181,14 @@ pub const CHECKS: &[Check] = &[
         |h| sshd(h, &[("X11UseLocalhost", "yes")])),
     check!(root "MNX-SSH-004", "SSH has no unattended login", "PermitEmptyPasswords no, PermitUserEnvironment no",
         ["UBTU-24-300031"], |h| sshd(h, &[("PermitEmptyPasswords", "no"), ("PermitUserEnvironment", "no")])),
+    check!(root "MNX-SSH-005", "Root cannot log in with SSH", "PermitRootLogin no", ["UBTU-24-400110"],
+        |h| setting(h, "PermitRootLogin")),
+    check!(root "MNX-SSH-006", "SSH limits the login attempts", "MaxAuthTries 3 or less", ["R79"],
+        |h| setting(h, "MaxAuthTries")),
+    check!(root "MNX-SSH-007", "SSH logs which key was used", "LogLevel VERBOSE or more detailed", ["UBTU-24-200090"],
+        |h| setting(h, "LogLevel")),
+    check!(root "MNX-SSH-008", "SSH agent forwarding is off", "AllowAgentForwarding no", ["R79"],
+        |h| setting(h, "AllowAgentForwarding")),
 
     // Accounts and passwords
     check!(root "MNX-ACC-001", "No account has a blank password", "no empty password field", ["UBTU-24-300027"],
@@ -174,12 +209,16 @@ pub const CHECKS: &[Check] = &[
             let nullok = pam_uses(&h.read("/etc/pam.d/common-auth")?, "pam_unix.so", Some("nullok"));
             info(if nullok { "nullok is set in common-auth" } else { "nullok is not set" }, vec![])
         }),
+    check!(root "MNX-ACC-008", "Root cannot log in with a password", "locked password for root", ["UBTU-24-400110"],
+        |h| root_password(&h.read("/etc/shadow")?)),
 
     // sudo
     check!(root "MNX-SUD-001", "sudo asks for the password again", "no NOPASSWD, !authenticate, or unlimited timeout",
         ["UBTU-24-300021"], |h| none_of(sudo_without_password(h.sudoers()?))),
     check!(root "MNX-SUD-002", "Who can use sudo", "reported only",
         ["R33", "R40", "UBTU-24-300019", "UBTU-24-300020", "UBTU-24-600130"], sudo_rules),
+    check!(root "MNX-SUD-003", "sudo runs commands in their own terminal", "use_pty on", ["R39"],
+        |h| setting(h, "use_pty")),
 
     // Files
     check!(root "MNX-FIL-001", "Sensitive files are protected", "restricted owner, group, and mode", ["R50", "R68"], sensitive_files),
@@ -249,11 +288,19 @@ pub const CHECKS: &[Check] = &[
         ["R75"], mail_alias),
     check!("MNX-SYS-004", "Disk encryption", "reported only", ["UBTU-24-600090"], disk_encryption),
     check!("MNX-SYS-005", "Separate partitions", "reported only", ["R28"], partitions),
-    check!("MNX-SYS-006", "Network ports in use", "reported only", ["R62", "R80"], open_ports),
+    check!("MNX-SYS-006", "Network ports in use", "reported only", ["R62", "R79", "R80"], open_ports),
 ];
 
 const COMMANDS: &[&str] = &["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"];
 const LIBRARIES: &[&str] = &["/usr/lib", "/usr/lib64"];
+const IPV4_ROUTES: &[&str] = &[
+    "net/ipv4/conf/all/accept_redirects",
+    "net/ipv4/conf/default/accept_redirects",
+    "net/ipv4/conf/all/send_redirects",
+    "net/ipv4/conf/default/send_redirects",
+    "net/ipv4/conf/all/accept_source_route",
+    "net/ipv4/conf/default/accept_source_route",
+];
 const JOURNAL: &[&str] = &["/run/log/journal", "/var/log/journal"];
 
 fn now() -> u64 {
@@ -262,15 +309,55 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+// Settings that `apply` can change
+
+/// Uses the rules of `apply`, so that the report and the plan never disagree.
+fn setting(host: &Host, name: &str) -> Found {
+    let item = if name.contains('.') {
+        sysctl::item(host, name)
+    } else if name == "use_pty" {
+        Some(sudo::item(host))
+    } else {
+        ssh::item(host, name)
+    };
+    from_item(item.ok_or_else(|| format!("{name} is not a known setting"))?)
+}
+
+fn from_item(item: Item) -> Found {
+    let (ok, value) = match item.state {
+        State::Missing(why) => return Ok(outcome(Status::NotApplicable, why)),
+        State::Unreadable(e) => return Err(e),
+        State::Keep(value) => (true, value),
+        State::Change { from, .. } => (false, from),
+    };
+    let equals = if item.name.contains('.') { " =" } else { "" };
+    pass_if(ok, format!("{}{equals} {value}", item.name))
+}
+
 // Kernel
 
-fn sysctl(host: &Host, key: &str, ok: fn(i64) -> bool) -> Found {
+fn read_kernel(host: &Host, key: &str) -> Result<i64, String> {
     let text = host.read(&format!("/proc/sys/{key}"))?;
     let value = text.trim();
-    let number = value
+    value
         .parse()
-        .map_err(|_| format!("unexpected value: {value}"))?;
-    pass_if(ok(number), format!("{} = {value}", key.replace('/', ".")))
+        .map_err(|_| format!("unexpected value: {value}"))
+}
+
+fn kernel_value(host: &Host, key: &str, ok: fn(i64) -> bool) -> Found {
+    let value = read_kernel(host, key)?;
+    pass_if(ok(value), format!("{} = {value}", key.replace('/', ".")))
+}
+
+fn all_zero(host: &Host, keys: &[&str]) -> Found {
+    let mut items = Vec::new();
+    for key in keys {
+        let value = read_kernel(host, key)?;
+        if value != 0 {
+            items.push(format!("{} = {value}", key.replace('/', ".")));
+        }
+    }
+    none_of_total(items, keys.len())
 }
 
 fn non_executable_memory(cpuinfo: &str, arch: &str) -> Found {
@@ -590,6 +677,24 @@ fn weak_hashes(shadow: &str) -> Vec<String> {
             (!locked && !strong).then(|| name.to_string())
         })
         .collect()
+}
+
+fn root_password(shadow: &str) -> Found {
+    let field = shadow
+        .lines()
+        .find_map(|l| l.strip_prefix("root:")?.split(':').next())
+        .ok_or("root is not in /etc/shadow")?;
+    let locked = field.starts_with(['!', '*']);
+    pass_if(
+        locked,
+        if locked {
+            "locked"
+        } else if field.is_empty() {
+            "blank password"
+        } else {
+            "root has a password"
+        },
+    )
 }
 
 /// Whether an active PAM line loads `module`, with `option` if one is given.

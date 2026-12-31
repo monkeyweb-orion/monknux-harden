@@ -14,6 +14,24 @@ pub const NOTICE: &str =
     "This is not a certification, and does not claim STIG or ANSSI compliance.";
 const LATER: &str = "Planned: this version does not check this rule yet.";
 
+/// Rules of which the checks only cover a part, and the part that is left out.
+/// They can fail, but they never count as met.
+#[rustfmt::skip]
+const PARTIAL: &[(&str, &str)] = &[
+    ("R9", "Left out: the limits on process IDs and perf samples, and stopping the server on any kernel error."),
+    ("R12", "Left out: forwarding and strict source checks, which containers and WireGuard depend on, and other ARP and TCP options."),
+    ("R14", "Left out: hiding the processes of other accounts in /proc."),
+    ("R39", "Left out: noexec and requiretty, which break automation, and umask, ignore_dot, and env_reset."),
+    ("R79", "Only SSH is checked. Other services depend on what you run."),
+];
+
+fn left_out(id: &str) -> Option<&'static str> {
+    PARTIAL
+        .iter()
+        .find(|(rule, _)| *rule == id)
+        .map(|(_, text)| *text)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuleResult {
@@ -53,7 +71,7 @@ impl RuleResult {
         match self {
             RuleResult::Fail => "the server does not meet the rule",
             RuleResult::Pass => "the server meets the rule",
-            RuleResult::Review => "depends on how you use the server",
+            RuleResult::Review => "depends on how you use the server, or is only partly checked",
             RuleResult::NotChecked => "could not run, or planned for a later version",
             RuleResult::Alternative => "Monknux OS handles it in a different way",
             RuleResult::NotApplicable => "about something this server does not have",
@@ -169,7 +187,8 @@ pub fn build(catalog: &Catalog, host: &Host, source: Option<Source>) -> Report {
             .map(|(at, outcome)| (CHECKS[*at].id, outcome.status))
             .collect();
         let statuses: Vec<Status> = related.iter().map(|(_, s)| *s).collect();
-        let result = rule_result(rule.decision, &statuses);
+        let partial = left_out(&rule.id);
+        let result = rule_result(rule.decision, &statuses, partial.is_some());
         *summary.slot(result) += 1;
         rules.push(RuleEntry {
             id: rule.id.clone(),
@@ -181,6 +200,9 @@ pub fn build(catalog: &Catalog, host: &Host, source: Option<Source>) -> Report {
             note: match rule.decision {
                 // The published reason says what we expect; the checks say what was found
                 Decision::Basic => String::new(),
+                Decision::Reinforced if !statuses.is_empty() => {
+                    partial.unwrap_or_default().to_string()
+                }
                 Decision::Reinforced | Decision::Maximum => LATER.to_string(),
                 _ => catalog.reasons[&rule.reason].en.clone(),
             },
@@ -223,20 +245,22 @@ pub fn build(catalog: &Catalog, host: &Host, source: Option<Source>) -> Report {
 }
 
 /// A failure always shows. A rule only passes when every check that applies has run.
-fn rule_result(decision: Decision, checks: &[Status]) -> RuleResult {
+fn rule_result(decision: Decision, checks: &[Status], partial: bool) -> RuleResult {
     match decision {
         Decision::Report => RuleResult::Review,
         Decision::Alternative => RuleResult::Alternative,
         Decision::NotApplicable => RuleResult::NotApplicable,
         Decision::NotAdopted => RuleResult::NotAdopted,
-        Decision::Reinforced | Decision::Maximum => RuleResult::NotChecked,
-        Decision::Basic => {
+        Decision::Maximum => RuleResult::NotChecked,
+        Decision::Basic | Decision::Reinforced => {
             if checks.contains(&Status::Fail) {
                 RuleResult::Fail
             } else if checks.is_empty() || checks.contains(&Status::NotChecked) {
                 RuleResult::NotChecked
             } else if checks.iter().all(|s| *s == Status::NotApplicable) {
                 RuleResult::NotApplicable
+            } else if partial {
+                RuleResult::Review
             } else {
                 RuleResult::Pass
             }
@@ -301,6 +325,25 @@ pub fn to_text(report: &Report, all: bool, color: bool) -> Result<String> {
             "checks need"
         };
         writeln!(out, "{need_root} {checks} root: run again with sudo.")?;
+    }
+
+    let reinforced = report.checks.iter().filter(|c| {
+        c.status == Status::Fail
+            && belongs_to(report, c, Decision::Reinforced)
+            && !belongs_to(report, c, Decision::Basic)
+    });
+    let count = reinforced.count();
+    if count > 0 {
+        let checks = if count == 1 {
+            "failed check belongs"
+        } else {
+            "failed checks belong"
+        };
+        writeln!(
+            out,
+            "{count} {checks} to the reinforced level. To see what it would change:\n  {} plan reinforced",
+            crate::PROGRAM
+        )?;
     }
 
     for (prefix, heading) in GROUPS {
@@ -383,6 +426,11 @@ fn write_details(out: &mut String, check: &CheckEntry, all: bool, color: bool) -
         writeln!(out, "{INDENT}{}", term::paint(color, term::DIM, &rules))?;
     }
     Ok(())
+}
+
+fn belongs_to(report: &Report, check: &CheckEntry, decision: Decision) -> bool {
+    let mut rules = report.rules.iter();
+    rules.any(|r| r.decision == decision && r.checks.contains(&check.id))
 }
 
 fn needs_root(check: &CheckEntry) -> bool {
