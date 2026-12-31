@@ -33,7 +33,7 @@ Colors are only used in a terminal. Set `NO_COLOR=1` to turn them off.
 
 ## Apply and undo (in development)
 
-Not in `0.1`. For now it only covers kernel settings.
+Not in `0.1`. It covers kernel, SSH, and `sudo` settings.
 
 ```bash
 sudo /usr/libexec/monknux/monknux-harden plan reinforced    # shows the changes, without applying them
@@ -44,10 +44,12 @@ sudo /usr/libexec/monknux/monknux-harden undo
 ```
 
 - A change must be confirmed within 120 seconds (`--confirm SECONDS`), from a **new** SSH connection: the one that applied it stays open even if new ones are refused. Otherwise it is undone, also if the server restarts first.
-- It writes its own file, `/etc/sysctl.d/99-monknux-zz-harden.conf`, and never edits yours.
+- Root can no longer log in with SSH. If no other account has both an SSH key and full access to `sudo`, nothing is applied.
+- SSH accepts 3 attempts per connection. If your client offers many keys, set `IdentitiesOnly yes` and the right key in it.
+- It writes its own files, and never edits yours: `/etc/sysctl.d/99-monknux-zz-harden.conf`, `/etc/ssh/sshd_config.d/10-monknux-harden.conf`, and `/etc/sudoers.d/10-monknux-harden`.
 - A setting that is already stricter is kept.
 - What was there before is saved in `/var/lib/monknux/harden`. `undo` puts back the last change.
-- If the file was edited by hand, `undo` stops and shows the difference. `undo --force` discards the edits.
+- If one of these files was edited by hand, `undo` stops and shows the difference. `undo --force` discards the edits.
 
 ## Results
 

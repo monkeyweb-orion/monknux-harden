@@ -6,8 +6,9 @@ use std::fmt::Write;
 use crate::confirm::{self, Pending, Phase, Watchdog};
 use crate::generation::{self, Content, Generation, SavedFile, Store};
 use crate::host::Host;
-use crate::sysctl::{self, SETTINGS, State, Value};
-use crate::term;
+use crate::item::{Item, State};
+use crate::sysctl::{self, SETTINGS, Value};
+use crate::{admin, ssh, sudo, term};
 
 /// Left by `monknuxctl fw ... --confirm` until the change is confirmed or undone.
 const FIREWALL_PENDING: &str = "/var/lib/monknux/fw-confirm/pending.json";
@@ -17,86 +18,157 @@ const HEADER: &str = "\
 # To go back: sudo /usr/libexec/monknux/monknux-harden undo
 ";
 
+/// Every file that this program may write.
+const FILES: [&str; 3] = [sysctl::FILE, ssh::FILE, sudo::FILE];
+
 pub struct Plan {
-    settings: Vec<State>,
+    groups: Vec<(&'static str, Vec<Item>)>,
+    kernel: Vec<Value>,
+    files: Vec<PlannedFile>,
+    /// Account that can take over from root, if its login is turned off. If there is none, why.
+    admin: Option<Result<String, Vec<String>>>,
+}
+
+struct PlannedFile {
+    path: &'static str,
     current: Option<Content>,
     wanted: Content,
 }
 
-impl Plan {
-    pub fn new(host: &Host) -> Result<Plan> {
-        let settings: Vec<State> = SETTINGS.iter().map(|s| s.state(host)).collect();
-        let mut text = HEADER.to_string();
-        for (setting, state) in SETTINGS.iter().zip(&settings) {
-            if let State::Known(values) = state {
-                text += &setting.lines(values);
-            }
-        }
-        Ok(Plan {
-            settings,
-            current: generation::read_file(&host.path(sysctl::FILE))?,
-            wanted: Content { text, mode: 0o644 },
+impl PlannedFile {
+    fn new(host: &Host, path: &'static str, lines: &str, mode: u32) -> Result<PlannedFile> {
+        Ok(PlannedFile {
+            path,
+            current: generation::read_file(&host.path(path))?,
+            wanted: Content {
+                text: format!("{HEADER}{lines}"),
+                mode,
+            },
         })
     }
 
-    fn values(&self) -> impl Iterator<Item = &Value> {
-        self.settings
-            .iter()
-            .filter_map(|state| match state {
-                State::Known(values) => Some(values),
-                _ => None,
-            })
-            .flatten()
+    fn changes(&self) -> bool {
+        self.current.as_ref() != Some(&self.wanted)
+    }
+}
+
+impl Plan {
+    pub fn new(host: &Host) -> Result<Plan> {
+        let mut kernel = Vec::new();
+        let mut kernel_items = Vec::new();
+        let mut kernel_lines = String::new();
+        for setting in SETTINGS {
+            let state = setting.state(host);
+            kernel_items.push(setting.item(&state));
+            if let sysctl::State::Known(values) = state {
+                kernel_lines += &setting.lines(&values);
+                kernel.extend(values);
+            }
+        }
+        let ssh_items = ssh::items(host);
+        let sudo_item = sudo::item(host);
+
+        // Without root, some folders cannot be read: the plan says so, and still shows the rest
+        let mut files = Vec::new();
+        if host.is_root {
+            files.push(PlannedFile::new(host, sysctl::FILE, &kernel_lines, 0o644)?);
+            if ssh::is_installed(host) {
+                let lines = ssh::lines(&ssh_items);
+                files.push(PlannedFile::new(host, ssh::FILE, &lines, 0o644)?);
+            }
+            if sudo::is_installed(host) {
+                files.push(PlannedFile::new(host, sudo::FILE, sudo::LINES, 0o440)?);
+            }
+        }
+        let admin = ssh::closes_root(&ssh_items).then(|| admin::find(host));
+        Ok(Plan {
+            groups: vec![
+                ("Kernel settings", kernel_items),
+                ("SSH", ssh_items),
+                ("sudo", vec![sudo_item]),
+            ],
+            kernel,
+            files,
+            admin,
+        })
     }
 
-    fn file_changes(&self) -> bool {
-        self.current.as_ref() != Some(&self.wanted)
+    fn items(&self) -> impl Iterator<Item = &Item> {
+        self.groups.iter().flat_map(|(_, items)| items)
     }
 
     pub fn has_changes(&self) -> bool {
-        self.file_changes() || self.values().any(|v| v.before != v.after)
+        self.files.iter().any(PlannedFile::changes)
+            || self
+                .items()
+                .any(|i| matches!(i.state, State::Change { .. }))
     }
 
     pub fn is_complete(&self) -> bool {
         !self
-            .settings
-            .iter()
-            .any(|s| matches!(s, State::Unreadable(_)))
+            .items()
+            .any(|i| matches!(i.state, State::Unreadable(_)))
+    }
+
+    /// Why this plan cannot be applied.
+    pub fn blocker(&self) -> Option<String> {
+        let Some(Err(reasons)) = &self.admin else {
+            return None;
+        };
+        let mut text = "Root is the only way in: no other account has both an SSH key and full \
+                        access to sudo.\n"
+            .to_string();
+        for reason in reasons {
+            text += &format!("  - {}\n", term::clean(reason));
+        }
+        text += "Create one, check that it can log in and use sudo, and try again.";
+        Some(text)
     }
 
     pub fn to_text(&self, color: bool) -> Result<String> {
         let mut out = String::new();
         writeln!(
             out,
-            "Reinforced level. This version only covers kernel settings: SSH, sudo, passwords,\n\
-             auditing, and file integrity come later.\n"
+            "Reinforced level. This version covers kernel settings, SSH, and sudo: passwords,\n\
+             auditing, and file integrity come later."
         )?;
-        writeln!(out, "{}", term::paint(color, term::BOLD, "Kernel settings"))?;
-        for (setting, state) in SETTINGS.iter().zip(&self.settings) {
-            let (label, code, detail) = match state {
-                State::Missing => ("SKIP", term::DIM, "not in this kernel".to_string()),
-                State::Unreadable(e) => ("UNKNOWN", term::YELLOW, e.clone()),
-                State::Known(values) => match values.iter().find(|v| v.before != v.after) {
-                    Some(v) => (
+        for (heading, items) in &self.groups {
+            writeln!(out, "\n{}", term::paint(color, term::BOLD, heading))?;
+            for item in items {
+                let (label, code, detail) = match &item.state {
+                    State::Missing(why) => ("SKIP", term::DIM, why.to_string()),
+                    State::Unreadable(e) => ("UNKNOWN", term::YELLOW, term::clean(e)),
+                    State::Keep(value) => ("KEEP", term::GREEN, term::clean(value)),
+                    State::Change { from, to } => (
                         "CHANGE",
                         term::YELLOW,
-                        format!("{} -> {}", v.before, v.after),
+                        format!("{} -> {to}", term::clean(from)),
                     ),
-                    None => ("KEEP", term::GREEN, values[0].before.to_string()),
-                },
+                };
+                let label = term::paint(color, code, &format!("{label:<7}"));
+                writeln!(out, "  {label}  {}: {detail}", item.name)?;
+                writeln!(out, "           {} ({})", item.about, item.rule)?;
+            }
+        }
+        if !self.files.is_empty() {
+            writeln!(out, "\n{}", term::paint(color, term::BOLD, "Files"))?;
+        }
+        for file in &self.files {
+            let (label, code) = match (&file.current, file.changes()) {
+                (None, _) => ("CREATE", term::YELLOW),
+                (Some(_), true) => ("REPLACE", term::YELLOW),
+                (Some(_), false) => ("KEEP", term::GREEN),
             };
             let label = term::paint(color, code, &format!("{label:<7}"));
-            writeln!(out, "  {label}  {}: {detail}", setting.name())?;
-            writeln!(out, "           {} ({})", setting.about, setting.rule)?;
+            writeln!(out, "  {label}  {}", file.path)?;
         }
-        writeln!(out, "\n{}", term::paint(color, term::BOLD, "Files"))?;
-        let (label, code) = match (&self.current, self.file_changes()) {
-            (None, _) => ("CREATE", term::YELLOW),
-            (Some(_), true) => ("REPLACE", term::YELLOW),
-            (Some(_), false) => ("KEEP", term::GREEN),
-        };
-        let label = term::paint(color, code, &format!("{label:<7}"));
-        writeln!(out, "  {label}  {}", sysctl::FILE)?;
+        if let Some(Ok(name)) = &self.admin {
+            writeln!(
+                out,
+                "\nRoot will not be able to log in with SSH. Use {} and sudo instead.",
+                term::clean(name)
+            )?;
+        }
         Ok(out)
     }
 }
@@ -128,13 +200,19 @@ pub fn apply(
     if !plan.is_complete() {
         bail!("some settings could not be read, so nothing was changed");
     }
+    if let Some(blocker) = plan.blocker() {
+        bail!("nothing was changed. {blocker}");
+    }
     let saved = Generation::new(
-        vec![SavedFile {
-            path: sysctl::FILE.to_string(),
-            before: plan.current.clone(),
-            after: plan.wanted.clone(),
-        }],
-        plan.values().cloned().collect(),
+        plan.files
+            .iter()
+            .map(|file| SavedFile {
+                path: file.path.to_string(),
+                before: file.current.clone(),
+                after: file.wanted.clone(),
+            })
+            .collect(),
+        plan.kernel.clone(),
     );
     let number = store.last()?.map_or(1, |(n, _)| n + 1);
     let pending = Pending::new(host, number, seconds)?;
@@ -163,19 +241,38 @@ fn write_all(host: &Host, saved: &Generation) -> Result<()> {
     for file in &saved.files {
         generation::write_file(&host.path(&file.path), &file.after)?;
     }
-    sysctl::apply(host, &saved.sysctl)
+    let host = &host.fresh();
+    if saved.has(sudo::FILE) {
+        sudo::verify(host)?;
+    }
+    sysctl::apply(host, &saved.sysctl)?;
+    if saved.has(ssh::FILE) {
+        // The running service only sees the new settings after they were checked
+        ssh::verify(host)?;
+        ssh::reload(host)?;
+    }
+    Ok(())
 }
 
-/// The saved generation is only removed when everything is back.
+/// Tries every step, even if one fails. The saved generation is only removed when all worked.
 fn restore(host: &Host, store: &Store, number: u32, saved: &Generation) -> Result<()> {
+    let mut errors = Vec::new();
     for file in &saved.files {
         let path = host.path(&file.path);
-        match &file.before {
-            Some(content) => generation::write_file(&path, content)?,
-            None => generation::remove_file(&path)?,
-        }
+        let result = match &file.before {
+            Some(content) => generation::write_file(&path, content),
+            None => generation::remove_file(&path),
+        };
+        errors.extend(result.err());
     }
-    sysctl::restore(host, &saved.sysctl)?;
+    if saved.has(ssh::FILE) {
+        errors.extend(ssh::reload(host).err());
+    }
+    errors.extend(sysctl::restore(host, &saved.sysctl).err());
+    if !errors.is_empty() {
+        let errors: Vec<String> = errors.iter().map(|e| format!("{e:#}")).collect();
+        bail!("{}", errors.join("; "));
+    }
     store.remove(number)
 }
 
@@ -292,18 +389,16 @@ pub fn status(host: &Host, store: &Store) -> Result<(String, bool)> {
     let last = store.last()?;
     let mut drift = Vec::new();
     let Some((number, saved)) = last else {
-        return Ok(
-            if generation::read_file(&host.path(sysctl::FILE))?.is_some() {
+        for path in FILES {
+            if generation::read_file(&host.path(path))?.is_some() {
                 let text = format!(
-                    "{} exists, but there is no saved change to undo.\n\
-                 It may come from a restored backup. Run plan to compare it with this server.\n",
-                    sysctl::FILE
+                    "{path} exists, but there is no saved change to undo.\n\
+                     It may come from a restored backup. Run plan to compare it with this server.\n"
                 );
-                (text, false)
-            } else {
-                ("No level applied.\n".to_string(), true)
-            },
-        );
+                return Ok((text, false));
+            }
+        }
+        return Ok(("No level applied.\n".to_string(), true));
     };
     for file in &saved.files {
         let current = generation::read_file(&host.path(&file.path))?;
@@ -315,24 +410,17 @@ pub fn status(host: &Host, store: &Store) -> Result<(String, bool)> {
             ));
         }
     }
-    for (setting, state) in SETTINGS.iter().zip(Plan::new(host)?.settings) {
-        match state {
-            State::Missing => {}
-            State::Unreadable(e) => drift.push(e),
-            State::Known(values) => {
-                if let Some(v) = values.iter().find(|v| v.before != v.after) {
-                    drift.push(format!(
-                        "{} is {}, expected {}",
-                        setting.name(),
-                        v.before,
-                        v.after
-                    ));
-                }
+    for item in Plan::new(host)?.items() {
+        match &item.state {
+            State::Missing(_) | State::Keep(_) => {}
+            State::Unreadable(e) => drift.push(e.clone()),
+            State::Change { from, to } => {
+                drift.push(format!("{} is {from}, expected {to}", item.name));
             }
         }
     }
     let mut out = format!(
-        "Reinforced level applied by monknux-harden {} (kernel settings only).\n\
+        "Reinforced level applied by monknux-harden {} (kernel settings, SSH, and sudo).\n\
          Saved changes: {number}\n",
         saved.version
     );

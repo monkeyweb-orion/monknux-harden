@@ -1,16 +1,21 @@
-//! Read-only access to the server. Only `sysctl` and `generation` write to it.
+//! Read-only access to the server. Only `sysctl`, `generation`, and `confirm` change it.
 
 use std::cell::OnceCell;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 
 use crate::scan::Scan;
+
+/// Stands for the programs of the server in tests.
+type Programs = Rc<dyn Fn(&str, &[&str]) -> Result<String, String>>;
 
 pub struct Host {
     /// `/` on a real server, a temporary folder in tests.
     prefix: PathBuf,
     pub is_root: bool,
+    programs: Option<Programs>,
     sshd: OnceCell<Result<String, String>>,
     sudoers: OnceCell<Result<Vec<String>, String>>,
     scan: OnceCell<Scan>,
@@ -30,6 +35,7 @@ impl Host {
         Host {
             prefix: prefix.into(),
             is_root,
+            programs: None,
             sshd: OnceCell::new(),
             sudoers: OnceCell::new(),
             scan: OnceCell::new(),
@@ -40,6 +46,20 @@ impl Host {
         let is_root = fs::read_to_string("/proc/self/status")
             .is_ok_and(|status| effective_uid(&status) == Some(0));
         Host::new("/", is_root)
+    }
+
+    #[cfg(test)]
+    pub fn with_programs(mut self, programs: Programs) -> Self {
+        self.programs = Some(programs);
+        self
+    }
+
+    /// The same server, without what was already read: needed after a change.
+    pub fn fresh(&self) -> Host {
+        Host {
+            programs: self.programs.clone(),
+            ..Host::new(&self.prefix, self.is_root)
+        }
     }
 
     pub fn path(&self, path: &str) -> PathBuf {
@@ -54,6 +74,9 @@ impl Host {
 
     /// Standard output of a command that succeeded.
     pub fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        if let Some(programs) = &self.programs {
+            return programs(program, args);
+        }
         let out = command(program, args)
             .output()
             .map_err(|e| format!("cannot run {program}: {e}"))?;
@@ -68,6 +91,9 @@ impl Host {
 
     /// First line printed by `systemctl`, whose exit code also reports the state.
     pub fn systemctl(&self, verb: &str, unit: &str) -> Result<String, String> {
+        if let Some(programs) = &self.programs {
+            return programs("systemctl", &[verb, unit]);
+        }
         let out = command("systemctl", &[verb, unit])
             .output()
             .map_err(|e| format!("cannot run systemctl: {e}"))?;
@@ -205,7 +231,7 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
         .collect()
 }
 
-fn sshd_value(config: &str, key: &str) -> Option<String> {
+pub fn sshd_value(config: &str, key: &str) -> Option<String> {
     config.lines().find_map(|line| {
         let (name, value) = line.split_once(' ')?;
         name.eq_ignore_ascii_case(key)

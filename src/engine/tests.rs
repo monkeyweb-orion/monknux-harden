@@ -2,6 +2,9 @@ use super::*;
 use crate::test_folder::Folder;
 use std::cell::RefCell;
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const ETC: &str = "etc/sysctl.d/99-monknux-zz-harden.conf";
 
@@ -67,6 +70,87 @@ fn server() -> Folder {
     folder
 }
 
+const KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// Adds OpenSSH and sudo, and an account that can take over from root.
+fn server_with_ssh() -> Folder {
+    let folder = server();
+    folder.write("usr/sbin/sshd", "", 0o755);
+    folder.write("usr/sbin/visudo", "", 0o755);
+    folder.write(
+        "etc/ssh/sshd_config.d/50-provider.conf",
+        "PermitRootLogin yes\nMaxAuthTries 2\n",
+        0o644,
+    );
+    folder.write("etc/sudoers.d/README", "# Local rules\n", 0o440);
+    folder.write(
+        "etc/sudoers",
+        "Defaults use_pty\n@includedir /etc/sudoers.d\n",
+        0o440,
+    );
+    folder.write(
+        "etc/passwd",
+        "root:x:0:0::/root:/bin/bash\nana:x:UID:1000::/home/ana:/bin/bash\n",
+        0o644,
+    );
+    folder.write(
+        "etc/shadow",
+        "root:*:1::::::\nana:!:1:0:99999:7:::\n",
+        0o640,
+    );
+    folder.write(
+        "home/ana/.ssh/authorized_keys",
+        &format!("ssh-ed25519 {KEY} ana\n"),
+        0o600,
+    );
+    for dir in ["home/ana", "home/ana/.ssh"] {
+        fs::set_permissions(folder.0.join(dir), PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    // The files of the test belong to whoever runs it, and that is what is verified
+    let uid = fs::metadata(&folder.0).unwrap().uid().max(1000);
+    let passwd = folder.0.join("etc/passwd");
+    let text = fs::read_to_string(&passwd).unwrap();
+    fs::write(&passwd, text.replace("UID", &uid.to_string())).unwrap();
+    folder
+}
+
+/// OpenSSH uses the first value of each setting, in the order of the file names.
+fn sshd_config(root: &Path) -> String {
+    let mut files: Vec<PathBuf> = fs::read_dir(root.join("etc/ssh/sshd_config.d"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let mut config = String::new();
+    for file in files {
+        config += &fs::read_to_string(file).unwrap().to_lowercase();
+    }
+    config
+        + "permitrootlogin yes\nmaxauthtries 6\nloglevel info\nallowagentforwarding yes\n\
+           permituserenvironment no\npubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys\n"
+}
+
+fn host_of(folder: &Folder) -> Host {
+    let root = folder.0.clone();
+    folder.host().with_programs(Rc::new(move |program, args| {
+        let log = root.join("calls");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        fs::write(&log, format!("{calls}{program} {}\n", args.join(" "))).unwrap();
+        match (program, args) {
+            ("sshd", _) => Ok(sshd_config(&root)),
+            ("sudo", _) => Ok("    (ALL) NOPASSWD: ALL\n".to_string()),
+            ("id", _) => Ok("ana sudo\n".to_string()),
+            ("systemctl", ["is-active", _]) => Ok("active".to_string()),
+            _ => Ok(String::new()),
+        }
+    }))
+}
+
+fn reloads(folder: &Folder) -> usize {
+    let calls = fs::read_to_string(folder.0.join("calls")).unwrap_or_default();
+    calls.matches("systemctl reload ssh.service").count()
+}
+
 fn value(folder: &Folder, path: &str) -> String {
     fs::read_to_string(folder.0.join("proc/sys").join(path)).unwrap()
 }
@@ -94,17 +178,17 @@ fn snapshot(folder: &Folder) -> Vec<(String, String)> {
 
 /// Applies without confirming.
 fn try_now(folder: &Folder, timer: &FakeTimer) -> Result<()> {
-    let host = folder.host();
+    let host = host_of(folder);
     apply(&host, &Store::wait(&host)?, &Plan::new(&host)?, timer, 60)
 }
 
 fn confirm_now(folder: &Folder, timer: &FakeTimer) -> Result<bool> {
-    let host = folder.host();
+    let host = host_of(folder);
     confirm(&host, &Store::wait(&host)?, timer)
 }
 
 fn rollback_now(folder: &Folder, timer: &FakeTimer, token: Option<&str>) -> bool {
-    let host = folder.host();
+    let host = host_of(folder);
     rollback(&host, &Store::wait(&host).unwrap(), timer, token).unwrap()
 }
 
@@ -121,21 +205,26 @@ fn apply_now(folder: &Folder) -> Result<()> {
 }
 
 fn undo_now(folder: &Folder, force: bool) -> Result<bool> {
-    let host = folder.host();
+    let host = host_of(folder);
     undo(&host, &Store::wait(&host)?, &FakeTimer::default(), force)
 }
 
 fn is_as_applied(folder: &Folder) -> bool {
-    let host = folder.host();
+    let host = host_of(folder);
     status(&host, &Store::wait(&host).unwrap()).unwrap().1
 }
 
 #[test]
-fn rules_exist_and_belong_to_the_reinforced_level() {
+fn rules_exist() {
     let catalog = crate::catalog::load().unwrap();
-    for setting in SETTINGS {
-        let rule = catalog.rules.iter().find(|r| r.id == setting.rule).unwrap();
-        assert_eq!(rule.decision, crate::catalog::Decision::Reinforced);
+    let plan = Plan::new(&host_of(&server_with_ssh())).unwrap();
+    assert_eq!(plan.items().count(), SETTINGS.len() + 6);
+    for item in plan.items() {
+        assert!(
+            catalog.rules.iter().any(|r| r.id == item.rule),
+            "{}",
+            item.rule
+        );
     }
 }
 
@@ -143,7 +232,7 @@ fn rules_exist_and_belong_to_the_reinforced_level() {
 fn planning_changes_nothing() {
     let folder = server();
     let before = snapshot(&folder);
-    let plan = Plan::new(&folder.host()).unwrap();
+    let plan = Plan::new(&host_of(&folder)).unwrap();
     assert!(plan.has_changes());
     let text = plan.to_text(false).unwrap();
     assert!(text.contains("CHANGE   kernel.kptr_restrict: 1 -> 2\n"));
@@ -175,7 +264,7 @@ fn apply_then_undo_leaves_everything_as_before() {
 fn a_second_apply_has_nothing_to_change() {
     let folder = server();
     apply_now(&folder).unwrap();
-    assert!(!Plan::new(&folder.host()).unwrap().has_changes());
+    assert!(!Plan::new(&host_of(&folder)).unwrap().has_changes());
 }
 
 #[test]
@@ -196,13 +285,13 @@ fn edited_files_are_only_undone_with_force() {
 fn a_failed_apply_puts_everything_back() {
     let folder = server();
     let before = snapshot(&folder);
-    let host = folder.host();
+    let host = host_of(&folder);
     let mut plan = Plan::new(&host).unwrap();
-    plan.settings.push(State::Known(vec![Value {
+    plan.kernel.push(Value {
         path: "kernel/gone".to_string(),
         before: 0,
         after: 1,
-    }]));
+    });
     let store = Store::wait(&host).unwrap();
     let timer = FakeTimer::default();
     assert!(apply(&host, &store, &plan, &timer, 60).is_err());
@@ -271,7 +360,7 @@ fn apply_refuses_unsafe_states() {
 #[test]
 fn only_one_command_at_a_time() {
     let folder = server();
-    let host = folder.host();
+    let host = host_of(&folder);
     let _first = Store::open(&host).unwrap();
     assert!(Store::open(&host).is_err());
 }
@@ -335,7 +424,7 @@ fn an_interrupted_rollback_does_not_undo_an_older_change() {
     let timer = FakeTimer::default();
     try_now(&folder, &timer).unwrap();
     // As if the rollback had stopped after removing the saved generation
-    let host = folder.host();
+    let host = host_of(&folder);
     Store::wait(&host).unwrap().remove(2).unwrap();
     assert!(rollback_now(&folder, &timer, Some("token-1")));
     assert_eq!(Store::wait(&host).unwrap().last().unwrap().unwrap().0, 1);
@@ -365,7 +454,7 @@ fn a_pending_change_can_be_undone_but_not_replaced() {
     let timer = FakeTimer::default();
     try_now(&folder, &timer).unwrap();
     assert!(try_now(&folder, &timer).is_err());
-    let host = folder.host();
+    let host = host_of(&folder);
     assert!(undo(&host, &Store::wait(&host).unwrap(), &timer, false).unwrap());
     assert_eq!(snapshot(&folder), before);
     assert!(timer.token.borrow().is_none());
@@ -382,5 +471,82 @@ fn nothing_is_applied_without_a_timer() {
     };
     assert!(try_now(&folder, &timer).is_err());
     assert_eq!(snapshot(&folder), before);
-    assert!(Pending::load(&folder.host()).unwrap().is_none());
+    assert!(Pending::load(&host_of(&folder)).unwrap().is_none());
+}
+
+#[test]
+fn ssh_and_sudo_are_applied_and_undone() {
+    let folder = server_with_ssh();
+    let before = snapshot(&folder);
+    let plan = Plan::new(&host_of(&folder)).unwrap();
+    assert!(plan.blocker().is_none(), "{:?}", plan.blocker());
+    let text = plan.to_text(false).unwrap();
+    assert!(
+        text.contains("CHANGE   PermitRootLogin: yes -> no\n"),
+        "{text}"
+    );
+    assert!(text.contains("Use ana and sudo instead."), "{text}");
+
+    apply_now(&folder).unwrap();
+    let ssh = fs::read_to_string(
+        folder
+            .0
+            .join("etc/ssh/sshd_config.d/10-monknux-harden.conf"),
+    )
+    .unwrap();
+    assert!(ssh.contains("PermitRootLogin no\n"));
+    // Stricter than the target
+    assert!(ssh.contains("MaxAuthTries 2\n"));
+    let sudo = folder.0.join("etc/sudoers.d/10-monknux-harden");
+    assert_eq!(fs::metadata(&sudo).unwrap().mode() & 0o777, 0o440);
+    assert_eq!(reloads(&folder), 1);
+    assert!(is_as_applied(&folder));
+    assert!(!Plan::new(&host_of(&folder)).unwrap().has_changes());
+
+    assert!(undo_now(&folder, false).unwrap());
+    assert_eq!(snapshot(&folder), before);
+    assert_eq!(reloads(&folder), 2);
+}
+
+#[test]
+fn root_login_stays_without_another_administrator() {
+    let folder = server_with_ssh();
+    fs::remove_file(folder.0.join("home/ana/.ssh/authorized_keys")).unwrap();
+    let before = snapshot(&folder);
+    let error = apply_now(&folder).unwrap_err().to_string();
+    assert!(error.contains("ana: it has no SSH key"), "{error}");
+    assert_eq!(snapshot(&folder), before);
+    assert_eq!(reloads(&folder), 0);
+    assert!(Pending::load(&host_of(&folder)).unwrap().is_none());
+
+    // Nothing to lose if root already cannot log in
+    folder.write(
+        "etc/ssh/sshd_config.d/50-provider.conf",
+        "PermitRootLogin no\n",
+        0o644,
+    );
+    apply_now(&folder).unwrap();
+}
+
+#[test]
+fn keys_that_others_can_change_do_not_count() {
+    let folder = server_with_ssh();
+    let ssh = folder.0.join("home/ana/.ssh");
+    fs::set_permissions(ssh, PermissionsExt::from_mode(0o770)).unwrap();
+    assert!(Plan::new(&host_of(&folder)).unwrap().blocker().is_some());
+}
+
+#[test]
+fn settings_that_another_file_overrides_are_not_kept() {
+    for (path, text) in [
+        ("etc/ssh/sshd_config.d/05-first.conf", "MaxAuthTries 9\n"),
+        ("etc/sudoers.d/90-last", "Defaults !use_pty\n"),
+    ] {
+        let folder = server_with_ssh();
+        folder.write(path, text, 0o440);
+        let before = snapshot(&folder);
+        let error = format!("{:#}", apply_now(&folder).unwrap_err());
+        assert!(error.contains("is still"), "{error}");
+        assert_eq!(snapshot(&folder), before);
+    }
 }

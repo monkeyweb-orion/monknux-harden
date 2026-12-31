@@ -6,7 +6,8 @@ if [ "$1" = remove ]; then
         echo "monknux-harden: a change is waiting for confirmation. Confirm it or undo it before removing the package." >&2
         exit 1
     fi
-    if [ -e /etc/sysctl.d/99-monknux-zz-harden.conf ]; then
+    if [ -e /etc/sysctl.d/99-monknux-zz-harden.conf ] || [ -e /etc/ssh/sshd_config.d/10-monknux-harden.conf ] \
+        || [ -e /etc/sudoers.d/10-monknux-harden ]; then
         echo "monknux-harden: the applied settings stay in place. To go back, install the package again and run undo." >&2
     fi
 fi
