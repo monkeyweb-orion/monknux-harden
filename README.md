@@ -1,8 +1,8 @@
 # monknux-harden
 
-Rule-by-rule hardening report for [Monknux OS](https://monknux.monkey.eng.br). It checks a server against rules from the French ANSSI BP-028 guide and the Ubuntu 24.04 STIG, and shows which ones the server meets, which ones it does not, and which ones we left out, with the reason.
+Rule-by-rule hardening report for [Monknux OS](https://monknux.monkey.eng.br). It checks a server against rules from the French ANSSI BP-028 guide and the Ubuntu 24.04 STIG, and shows which ones the server meets, which ones it does not, and which ones we left out, with the reason. It can also apply kernel, SSH, and `sudo` settings, and undo them.
 
-> **Status:** `0.1` only reports: it never changes the server. Applying and undoing settings is in development for `0.2`, and is described [below](#apply-and-undo-in-development).
+> **Status:** `report` never changes the server. Only `apply`, `confirm`, and `undo` do, as described [below](#apply-and-undo).
 
 This is not a certification, and it does not claim STIG or ANSSI compliance. There is no STIG for Debian, so the Ubuntu 24.04 one is used as a reference.
 
@@ -31,9 +31,9 @@ Colors are only used in a terminal. Set `NO_COLOR=1` to turn them off.
 | `2` | Wrong usage |
 | `3` | At least one rule failed |
 
-## Apply and undo (in development)
+## Apply and undo
 
-Not in `0.1`. It covers kernel, SSH, and `sudo` settings.
+`reinforced` is the only level for now. It covers kernel, SSH, and `sudo` settings.
 
 ```bash
 sudo /usr/libexec/monknux/monknux-harden plan reinforced    # shows the changes, without applying them
@@ -74,7 +74,7 @@ From Monknux OS `0.5.0`, `monknuxctl doctor` includes two checks once a level is
 | Not applicable | About something the server does not have |
 | Not adopted | Left out on purpose |
 
-Version `0.1` checks the 51 rules of the Basic level. The development version also checks the 7 rules behind what `apply` changes:
+Version `0.2` checks the 51 rules of the Basic level, and the 7 rules behind what `apply` changes:
 
 - Two can pass: `UBTU-24-200090` (SSH logs) and `UBTU-24-400110` (no root login). The second one also needs a locked root password, which `apply` does not change.
 - `R9`, `R12`, `R14`, `R39`, and `R79` can fail, but never pass, because some of their options are left out.
@@ -93,7 +93,7 @@ The other rules of the Reinforced level, and the Maximum level, come later.
 cargo test
 packaging/build-deb.sh amd64        # or arm64; the package goes to dist/
 docker run --rm -v "$PWD:/src:ro" debian:trixie-slim bash -c '/src/packaging/test-deb.sh /src/dist/*_amd64.deb'
-tests/test-image.sh IMAGE.qcow2 dist/monknux-harden_0.1.0_amd64.deb   # needs KVM
+tests/test-image.sh IMAGE.qcow2 dist/monknux-harden_0.2.0_amd64.deb   # needs KVM
 ```
 
 The rules and decisions are in [data/rules.json](data/rules.json), and the checks are in [src/checks.rs](src/checks.rs).
