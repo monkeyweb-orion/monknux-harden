@@ -1,4 +1,4 @@
-//! Read-only access to the server. Nothing in this package writes to the system.
+//! Read-only access to the server. Only `sysctl` and `generation` write to it.
 
 use std::cell::OnceCell;
 use std::fs;

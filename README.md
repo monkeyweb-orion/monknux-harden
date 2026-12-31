@@ -2,7 +2,7 @@
 
 Rule-by-rule hardening report for [Monknux OS](https://monknux.monkey.eng.br). It checks a server against rules from the French ANSSI BP-028 guide and the Ubuntu 24.04 STIG, and shows which ones the server meets, which ones it does not, and which ones we left out, with the reason.
 
-> **Status:** `0.1` only reports: it never changes the server. Applying and undoing settings is planned for `0.2`.
+> **Status:** `0.1` only reports: it never changes the server. Applying and undoing settings is in development for `0.2`, and is described [below](#apply-and-undo-in-development).
 
 This is not a certification, and it does not claim STIG or ANSSI compliance. There is no STIG for Debian, so the Ubuntu 24.04 one is used as a reference.
 
@@ -30,6 +30,22 @@ Colors are only used in a terminal. Set `NO_COLOR=1` to turn them off.
 | `1` | Error |
 | `2` | Wrong usage |
 | `3` | At least one rule failed |
+
+## Apply and undo (in development)
+
+Not in `0.1`. For now it only covers kernel settings.
+
+```bash
+sudo /usr/libexec/monknux/monknux-harden plan reinforced    # shows the changes, without applying them
+sudo /usr/libexec/monknux/monknux-harden apply reinforced
+sudo /usr/libexec/monknux/monknux-harden status             # exit status 3 if anything is different
+sudo /usr/libexec/monknux/monknux-harden undo
+```
+
+- It writes its own file, `/etc/sysctl.d/99-monknux-zz-harden.conf`, and never edits yours.
+- A setting that is already stricter is kept.
+- What was there before is saved in `/var/lib/monknux/harden`. `undo` puts back the last change.
+- If the file was edited by hand, `undo` stops and shows the difference. `undo --force` discards the edits.
 
 ## Results
 

@@ -2,7 +2,7 @@
 name = "monknux-harden"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Rule-by-rule hardening report for Monknux OS, based on ANSSI BP-028 and the Ubuntu 24.04 STIG"
 authors = ["Fernando Rodrigues <fernando@monkey.eng.br>"]
 license = "MIT"

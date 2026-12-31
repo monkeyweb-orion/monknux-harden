@@ -33,6 +33,13 @@ pub fn paint(color: bool, code: &str, text: &str) -> String {
     }
 }
 
+/// File names come from the server: control characters must not reach the terminal.
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

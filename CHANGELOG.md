@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `plan`, `apply`, `status`, and `undo` for the kernel settings of the reinforced level. The previous state is saved before each change.
 - The text report starts with a summary, groups the checks by subject, and uses colors in the terminal. The JSON report did not change.
 - Without `sudo`, the checks that need root take a single line. `--all` still lists them.
 

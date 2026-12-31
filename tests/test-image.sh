@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the package in a Monknux OS image and check its report: tests/test-image.sh IMAGE.qcow2 PACKAGE.deb [OUT_DIR]
+# Install the package in a Monknux OS image, check its report, and apply and undo a level: tests/test-image.sh IMAGE.qcow2 PACKAGE.deb [OUT_DIR]
 # The image is not changed: the virtual machine (amd64, KVM) runs on a temporary copy-on-write disk.
 # Several images can be tested at the same time.
 set -euo pipefail
@@ -52,12 +52,19 @@ OPTIONS=(-i "$TMP/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/nu
     -o ConnectTimeout=3 -o BatchMode=yes)
 guest() { ssh "${OPTIONS[@]}" -p "$PORT" monknux@127.0.0.1 "$@"; }
 
-for _ in $(seq 60); do
-    kill -0 "$QEMU_PID" 2>/dev/null || fail "the virtual machine stopped"
-    if guest true 2>/dev/null; then READY=1; break; fi
-    sleep 1
-done
-[ -n "${READY:-}" ] || { tail -n 20 "$TMP/serial.log" >&2; fail "no SSH access after the wait"; }
+# Waits for SSH, and for a boot other than $1 if given
+wait_ssh() {
+    local boot
+    for _ in $(seq 60); do
+        kill -0 "$QEMU_PID" 2>/dev/null || fail "the virtual machine stopped"
+        boot="$(guest cat /proc/sys/kernel/random/boot_id 2>/dev/null)" || boot=""
+        if [ -n "$boot" ] && [ "$boot" != "${1:-}" ]; then return; fi
+        sleep 1
+    done
+    tail -n 20 "$TMP/serial.log" >&2
+    fail "no SSH access after the wait"
+}
+wait_ssh
 guest 'sudo cloud-init status --wait >/dev/null' || true
 
 scp -q "${OPTIONS[@]}" -P "$PORT" "$DEB" monknux@127.0.0.1:/tmp/package.deb
@@ -100,3 +107,42 @@ stuck = [(c["id"], c["found"]) for c in root["checks"] if c["status"] == "not-ch
 assert not stuck, stuck
 print("OK:", sys.argv[3], root["summary"])
 EOF
+
+# Runs a script in the guest, after the functions it needs
+guest_test() {
+    { cat "$TMP/functions.sh"; cat; } | guest 'bash -s' > "$TMP/guest.log" 2>&1 \
+        || { cat "$TMP/guest.log" >&2; fail "$1"; }
+}
+cat > "$TMP/functions.sh" <<'EOF'
+set -euo pipefail
+HARDEN=/usr/libexec/monknux/monknux-harden
+etc() { sudo find /etc -type f -printf '%p %m %U %G ' -exec sha256sum {} \; | sort; }
+kernel() { sudo sysctl -a 2>/dev/null | grep -E '^(kernel\.(kptr|sysrq|perf_event_paranoid)|net\.core\.bpf_jit|net\.ipv4\.conf\..*\.secure_redirects|fs\.(protected|suid))' | sort; }
+same() { diff "$1" "$2" || { echo "$3"; exit 1; }; }
+EOF
+
+guest_test "apply and undo failed" <<'EOF'
+etc > /tmp/etc.before; kernel > /tmp/kernel.before
+sudo "$HARDEN" plan reinforced
+etc > /tmp/etc.now; same /tmp/etc.before /tmp/etc.now "plan changed /etc"
+if sudo "$HARDEN" apply reinforced < /dev/null; then echo "applied without confirmation"; exit 1; fi
+sudo "$HARDEN" apply reinforced --yes
+sudo "$HARDEN" status
+sudo "$HARDEN" apply reinforced --yes | grep -q '^Nothing to change' || { echo "the second apply changed something"; exit 1; }
+sudo "$HARDEN" undo
+etc > /tmp/etc.now; same /tmp/etc.before /tmp/etc.now "undo left changes in /etc"
+kernel > /tmp/kernel.now; same /tmp/kernel.before /tmp/kernel.now "undo left kernel settings changed"
+sudo "$HARDEN" apply reinforced --yes > /dev/null
+cp /tmp/kernel.before ~/kernel.before
+EOF
+
+BOOT="$(guest cat /proc/sys/kernel/random/boot_id)"
+guest 'sudo systemctl reboot' || true
+wait_ssh "$BOOT"
+guest_test "the level did not survive a restart" <<'EOF'
+systemctl is-system-running --wait > /dev/null || true
+sudo "$HARDEN" status
+sudo "$HARDEN" undo
+kernel > /tmp/kernel.now; same ~/kernel.before /tmp/kernel.now "undo after a restart left kernel settings changed"
+EOF
+echo "OK: $NAME apply, undo, and restart"
