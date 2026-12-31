@@ -6,6 +6,17 @@ Rule-by-rule hardening report for [Monknux OS](https://monknux.monkey.eng.br). I
 
 This is not a certification, and it does not claim STIG or ANSSI compliance. There is no STIG for Debian, so the Ubuntu 24.04 one is used as a reference.
 
+## Install
+
+On a server with Monknux OS:
+
+```bash
+sudo apt update
+sudo apt install monknux-harden
+```
+
+Installing it does not change any setting of the server.
+
 ## Use
 
 ```bash
