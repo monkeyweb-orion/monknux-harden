@@ -56,6 +56,10 @@ fn server() -> Folder {
         ("net/ipv4/conf/all/secure_redirects", "1"),
         ("net/ipv4/conf/eth0/secure_redirects", "1"),
         ("net/ipv4/conf/wg0/secure_redirects", "0"),
+        // Only `default` is open, as in Monknux OS 0.4
+        ("net/ipv4/conf/default/accept_source_route", "1"),
+        ("net/ipv4/conf/all/accept_source_route", "0"),
+        ("net/ipv4/conf/eth0/accept_source_route", "0"),
         ("fs/protected_fifos", "1"),
         ("fs/protected_regular", "2"),
         ("fs/suid_dumpable", "0"),
@@ -248,6 +252,8 @@ fn apply_then_undo_leaves_everything_as_before() {
     apply_now(&folder).unwrap();
     assert_eq!(value(&folder, "kernel/sysrq"), "0");
     assert_eq!(value(&folder, "net/ipv4/conf/eth0/secure_redirects"), "0");
+    let default_route = "net/ipv4/conf/default/accept_source_route";
+    assert_eq!(value(&folder, default_route), "0");
     let file = fs::read_to_string(folder.0.join(ETC)).unwrap();
     assert!(file.contains("net.ipv4.conf.*.secure_redirects = 0\n"));
     // Stricter than the target: kept, and written that way
