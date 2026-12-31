@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-12-31
 
 - `plan`, `apply`, `status`, and `undo` for the kernel, SSH, and `sudo` settings of the reinforced level. The previous state is saved before each change.
 - `confirm` keeps a change. Without it, the change is undone after 120 seconds, or when the server restarts.
