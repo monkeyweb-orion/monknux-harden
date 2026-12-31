@@ -251,7 +251,7 @@ fn every_setting_of_the_level_has_a_check() {
             .iter()
             .map(|s| s.item(&sysctl::State::Missing)),
     );
-    assert_eq!(items.len(), 14);
+    assert_eq!(items.len(), 17);
     for item in items {
         let check = CHECKS
             .iter()

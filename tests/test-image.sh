@@ -117,7 +117,7 @@ cat > "$TMP/functions.sh" <<'EOF'
 set -euo pipefail
 HARDEN=/usr/libexec/monknux/monknux-harden
 etc() { sudo find /etc -type f -printf '%p %m %U %G ' -exec sha256sum {} \; | sort; }
-kernel() { { sudo sysctl -a 2>/dev/null; sudo sshd -T; } | grep -E '^(permitrootlogin|maxauthtries|loglevel|allowagent|kernel\.(kptr|sysrq|perf_event_paranoid)|net\.core\.bpf_jit|net\.ipv4\.conf\..*\.secure_redirects|fs\.(protected|suid))' | sort; }
+kernel() { { sudo sysctl -a 2>/dev/null; sudo sshd -T; } | grep -E '^(permitrootlogin|maxauthtries|loglevel|allowagent|kernel\.(kptr|sysrq|perf_event_paranoid)|net\.core\.bpf_jit|net\.ipv4\.conf\..*\.(secure_redirects|accept_redirects|send_redirects|accept_source_route)|fs\.(protected|suid))' | sort; }
 same() { diff "$1" "$2" || { echo "$3"; exit 1; }; }
 EOF
 
@@ -194,12 +194,20 @@ EOF
 guest "sudo /usr/libexec/monknux/monknux-harden report --json || [ \$? = 3 ]" > "$TMP/after.json"
 python3 - "$TMP/root.json" "$TMP/after.json" <<'EOF' || fail "the report does not match what was applied"
 import json, sys
-before, after = ({c["id"]: c for c in json.load(open(p))["checks"]} for p in sys.argv[1:3])
+reports = [json.load(open(p)) for p in sys.argv[1:3]]
+before, after = ({c["id"]: c for c in r["checks"]} for r in reports)
+results = {r["id"]: r["result"] for r in reports[1]["rules"]}
 applied = ["MNX-SUD-003"] + ["MNX-SSH-%03d" % n for n in range(4, 9)]
-applied += ["MNX-KRN-%03d" % n for n in (7, 8, 9, 11, 12, 14, 15, 18)]
+applied += ["MNX-KRN-%03d" % n for n in (7, 8, 9, 11, 12, 13, 14, 15, 18, 19, 20)]
 bad = [(i, after[i]["found"]) for i in applied if after[i]["status"] != "pass"]
 bad += [(i, c["found"]) for i, c in after.items() if c["status"] == "fail" and before[i]["status"] != "fail"]
 assert not bad, bad
+# Rules that are only partly covered never pass, but must no longer fail. The base image lacks
+# the kernel settings that come with the Monknux OS firewall package
+partly = {i: results[i] for i in ("R39", "R79")}
+if before["MNX-KRN-002"]["status"] == "pass":
+    partly.update({i: results[i] for i in ("R9", "R12", "R14")})
+assert set(partly.values()) == {"review"}, partly
 fixed = [i for i in after if before[i]["status"] == "fail" and after[i]["status"] == "pass"]
 assert "MNX-SSH-006" in fixed, fixed
 print("OK: fixed by the level:", *fixed)

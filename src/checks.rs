@@ -132,9 +132,12 @@ pub const CHECKS: &[Check] = &[
         |h| setting(h, "net.core.bpf_jit_harden")),
     check!("MNX-KRN-012", "ICMP redirects from gateways are ignored", "net.ipv4.conf.*.secure_redirects = 0", ["R12"],
         |h| setting(h, "net.ipv4.conf.*.secure_redirects")),
-    check!("MNX-KRN-013", "Other IPv4 redirects and source routes are off",
-        "accept_redirects, send_redirects, and accept_source_route = 0", ["R12"],
-        |h| all_zero(h, IPV4_ROUTES)),
+    check!("MNX-KRN-013", "Other ICMP redirects are ignored", "net.ipv4.conf.*.accept_redirects = 0", ["R12"],
+        |h| setting(h, "net.ipv4.conf.*.accept_redirects")),
+    check!("MNX-KRN-019", "ICMP redirects are not sent", "net.ipv4.conf.*.send_redirects = 0", ["R12"],
+        |h| setting(h, "net.ipv4.conf.*.send_redirects")),
+    check!("MNX-KRN-020", "Source routes are refused", "net.ipv4.conf.*.accept_source_route = 0", ["R12"],
+        |h| setting(h, "net.ipv4.conf.*.accept_source_route")),
     check!(root "MNX-KRN-014", "Named pipes in shared folders are protected", "fs.protected_fifos = 2", ["R14"],
         |h| setting(h, "fs.protected_fifos")),
     check!(root "MNX-KRN-015", "Files in shared folders are protected", "fs.protected_regular = 2", ["R14"],
@@ -293,14 +296,6 @@ pub const CHECKS: &[Check] = &[
 
 const COMMANDS: &[&str] = &["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"];
 const LIBRARIES: &[&str] = &["/usr/lib", "/usr/lib64"];
-const IPV4_ROUTES: &[&str] = &[
-    "net/ipv4/conf/all/accept_redirects",
-    "net/ipv4/conf/default/accept_redirects",
-    "net/ipv4/conf/all/send_redirects",
-    "net/ipv4/conf/default/send_redirects",
-    "net/ipv4/conf/all/accept_source_route",
-    "net/ipv4/conf/default/accept_source_route",
-];
 const JOURNAL: &[&str] = &["/run/log/journal", "/var/log/journal"];
 
 fn now() -> u64 {
@@ -336,28 +331,13 @@ fn from_item(item: Item) -> Found {
 
 // Kernel
 
-fn read_kernel(host: &Host, key: &str) -> Result<i64, String> {
+fn kernel_value(host: &Host, key: &str, ok: fn(i64) -> bool) -> Found {
     let text = host.read(&format!("/proc/sys/{key}"))?;
     let value = text.trim();
-    value
+    let number = value
         .parse()
-        .map_err(|_| format!("unexpected value: {value}"))
-}
-
-fn kernel_value(host: &Host, key: &str, ok: fn(i64) -> bool) -> Found {
-    let value = read_kernel(host, key)?;
-    pass_if(ok(value), format!("{} = {value}", key.replace('/', ".")))
-}
-
-fn all_zero(host: &Host, keys: &[&str]) -> Found {
-    let mut items = Vec::new();
-    for key in keys {
-        let value = read_kernel(host, key)?;
-        if value != 0 {
-            items.push(format!("{} = {value}", key.replace('/', ".")));
-        }
-    }
-    none_of_total(items, keys.len())
+        .map_err(|_| format!("unexpected value: {value}"))?;
+    pass_if(ok(number), format!("{} = {value}", key.replace('/', ".")))
 }
 
 fn non_executable_memory(cpuinfo: &str, arch: &str) -> Found {
