@@ -31,7 +31,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "turns off the SysRq keys on the console" },
     Setting { path: "kernel/perf_event_paranoid", target: 2, ok: |v| v >= 2, rule: "R9",
         about: "limits performance monitoring for regular users" },
-    Setting { path: "net/core/bpf_jit_harden", target: 2, ok: |v| v >= 2, rule: "R9",
+    Setting { path: "net/core/bpf_jit_harden", target: 2, ok: |v| v >= 2, rule: "R12",
         about: "protects the BPF compiler, for all users" },
     Setting { path: "net/ipv4/conf/*/secure_redirects", target: 0, ok: |v| v == 0, rule: "R12",
         about: "ignores ICMP redirects, on every interface" },
@@ -130,6 +130,12 @@ impl Setting {
                 .collect()
         }
     }
+}
+
+/// `name` is written with dots, as in `sysctl.d`.
+pub fn item(host: &Host, name: &str) -> Option<Item> {
+    let setting = SETTINGS.iter().find(|s| dotted(s.path) == name)?;
+    Some(setting.item(&setting.state(host)))
 }
 
 fn dotted(path: &str) -> String {

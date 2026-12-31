@@ -70,6 +70,15 @@ pub fn items(host: &Host) -> Vec<Item> {
         .collect()
 }
 
+/// Without OpenSSH, the item says that it is not installed.
+pub fn item(host: &Host, name: &str) -> Option<Item> {
+    let mut items = items(host);
+    if !is_installed(host) {
+        return items.pop();
+    }
+    items.into_iter().find(|i| i.name == name)
+}
+
 /// True if the plan turns off the login of root.
 pub fn closes_root(items: &[Item]) -> bool {
     items

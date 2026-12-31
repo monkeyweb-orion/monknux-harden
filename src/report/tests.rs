@@ -12,17 +12,38 @@ fn sample(source: Option<Source>) -> Report {
 #[test]
 fn results_never_claim_more_than_the_checks() {
     use Status::*;
-    let basic = |checks: &[Status]| rule_result(Decision::Basic, checks);
+    let basic = |checks: &[Status]| rule_result(Decision::Basic, checks, false);
     assert_eq!(basic(&[Pass, Fail, NotChecked]), RuleResult::Fail);
     assert_eq!(basic(&[Pass, NotChecked]), RuleResult::NotChecked);
     assert_eq!(basic(&[]), RuleResult::NotChecked);
     assert_eq!(basic(&[Pass, NotApplicable]), RuleResult::Pass);
     assert_eq!(basic(&[NotApplicable]), RuleResult::NotApplicable);
+    let partial = |checks: &[Status]| rule_result(Decision::Reinforced, checks, true);
+    assert_eq!(partial(&[Pass]), RuleResult::Review);
+    assert_eq!(partial(&[Pass, Fail]), RuleResult::Fail);
+    assert_eq!(partial(&[Pass, NotChecked]), RuleResult::NotChecked);
+    let reinforced = |checks: &[Status]| rule_result(Decision::Reinforced, checks, false);
+    assert_eq!(reinforced(&[Pass]), RuleResult::Pass);
+    assert_eq!(reinforced(&[]), RuleResult::NotChecked);
     assert_eq!(
-        rule_result(Decision::Reinforced, &[Pass]),
+        rule_result(Decision::Maximum, &[Pass], false),
         RuleResult::NotChecked
     );
-    assert_eq!(rule_result(Decision::Report, &[Info]), RuleResult::Review);
+    assert_eq!(
+        rule_result(Decision::Report, &[Info], false),
+        RuleResult::Review
+    );
+}
+
+#[test]
+fn rules_that_are_partly_checked_say_so() {
+    let report = sample(None);
+    for (id, text) in PARTIAL {
+        let rule = report.rules.iter().find(|r| r.id == *id).unwrap();
+        assert_eq!(rule.decision, Decision::Reinforced, "{id}");
+        assert!(!rule.checks.is_empty(), "{id}");
+        assert_eq!(rule.note, *text);
+    }
 }
 
 #[test]
@@ -108,8 +129,25 @@ fn failures_show_what_was_found_and_expected() {
     assert!(text.contains(
         "  FAIL     MNX-KRN-002  Kernel log is restricted\n           \
          kernel.dmesg_restrict = 0 (expected: kernel.dmesg_restrict = 1)\n           \
-         Rules: UBTU-24-600140\n"
+         Rules: R9, UBTU-24-600140\n"
     ));
+}
+
+#[test]
+fn failures_of_the_reinforced_level_point_to_the_plan() {
+    let mut report = sample(None);
+    assert!(
+        !to_text(&report, false, false)
+            .unwrap()
+            .contains("plan reinforced")
+    );
+    // The first one also belongs to a basic rule, so it is not only about the level
+    for id in ["MNX-KRN-002", "MNX-KRN-008"] {
+        let check = report.checks.iter_mut().find(|c| c.id == id);
+        check.unwrap().status = Status::Fail;
+    }
+    let text = to_text(&report, false, false).unwrap();
+    assert!(text.contains("\n1 failed check belongs to the reinforced level."));
 }
 
 #[test]

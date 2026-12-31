@@ -5,7 +5,8 @@
 - `plan`, `apply`, `status`, and `undo` for the kernel, SSH, and `sudo` settings of the reinforced level. The previous state is saved before each change.
 - `confirm` keeps a change. Without it, the change is undone after 120 seconds, or when the server restarts.
 - Root login with SSH is only turned off if another account has an SSH key and full access to `sudo`.
-- The text report starts with a summary, groups the checks by subject, and uses colors in the terminal. The JSON report did not change.
+- The report checks 7 rules of the reinforced level, with 18 new checks. A server that does not use this level now gets more failed rules than with 0.1.0, and exit status 3. Rules that are only partly checked never count as passed.
+- The text report starts with a summary, groups the checks by subject, and uses colors in the terminal. The format of the JSON report did not change.
 - Without `sudo`, the checks that need root take a single line. `--all` still lists them.
 
 ## [0.1.0] - 2026-12-30
