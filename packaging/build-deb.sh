@@ -44,8 +44,8 @@ Depends: monknux-base
 Homepage: https://github.com/monkeyweb-orion/monknux-harden
 Description: rule-by-rule hardening report for Monknux OS
  Checks the server against rules based on ANSSI BP-028 and the Ubuntu 24.04
- STIG, and shows the result of each rule. It can also apply kernel settings,
- and undo them. Installing it does not change any setting.
+ STIG, and shows the result of each rule. It can also apply kernel,
+ SSH, and sudo settings, and undo them. Installing it does not change any setting.
  .
  This is not a certification, and does not claim STIG or ANSSI compliance.
 EOF

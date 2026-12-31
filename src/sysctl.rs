@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 
 use crate::host::Host;
+use crate::item::{self, Item};
 
 /// `sysctl.d` uses the last value read, so this name comes after the files of Monknux OS.
 pub const FILE: &str = "/etc/sysctl.d/99-monknux-zz-harden.conf";
@@ -18,8 +19,8 @@ pub struct Setting {
     target: i64,
     /// True for the target and for anything stricter, which is never loosened.
     ok: fn(i64) -> bool,
-    pub about: &'static str,
-    pub rule: &'static str,
+    about: &'static str,
+    rule: &'static str,
 }
 
 #[rustfmt::skip]
@@ -58,8 +59,23 @@ pub enum State {
 }
 
 impl Setting {
-    pub fn name(&self) -> String {
-        dotted(self.path)
+    pub fn item(&self, state: &State) -> Item {
+        Item {
+            name: dotted(self.path),
+            about: self.about,
+            rule: self.rule,
+            state: match state {
+                State::Missing => item::State::Missing("not in this kernel"),
+                State::Unreadable(e) => item::State::Unreadable(e.clone()),
+                State::Known(values) => match values.iter().find(|v| v.before != v.after) {
+                    Some(v) => item::State::Change {
+                        from: v.before.to_string(),
+                        to: v.after.to_string(),
+                    },
+                    None => item::State::Keep(values[0].before.to_string()),
+                },
+            },
+        }
     }
 
     pub fn state(&self, host: &Host) -> State {

@@ -1,11 +1,15 @@
+mod admin;
 mod catalog;
 mod checks;
 mod confirm;
 mod engine;
 mod generation;
 mod host;
+mod item;
 mod report;
 mod scan;
+mod ssh;
+mod sudo;
 mod sysctl;
 mod term;
 #[cfg(test)]
@@ -82,7 +86,7 @@ enum Command {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Level {
-    /// For most servers. This version only covers kernel settings
+    /// For most servers. This version covers kernel settings, SSH, and sudo
     #[value(alias = "reforcado")]
     Reinforced,
 }
@@ -121,6 +125,12 @@ fn run() -> Result<ExitCode> {
         } => {
             let plan = engine::Plan::new(&host)?;
             print(&plan.to_text(color)?)?;
+            if let Some(blocker) = plan.blocker()
+                && host.is_root
+            {
+                print(&format!("\nThis plan cannot be applied. {blocker}\n"))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             print(if !plan.is_complete() {
                 "\nSome settings need root: run again with sudo.\n"
             } else if plan.has_changes() {
@@ -143,6 +153,9 @@ fn run() -> Result<ExitCode> {
             if !plan.has_changes() {
                 print("\nNothing to change.\n")?;
                 return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(blocker) = plan.blocker() {
+                bail!("nothing was changed. {blocker}");
             }
             if !yes && !ask("\nApply these changes? [y/N] ")? {
                 print("Nothing was changed.\n")?;

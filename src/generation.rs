@@ -45,6 +45,10 @@ impl Generation {
             sysctl,
         }
     }
+
+    pub fn has(&self, path: &str) -> bool {
+        self.files.iter().any(|file| file.path == path)
+    }
 }
 
 /// Access to the saved generations. Only one program at a time can hold it.

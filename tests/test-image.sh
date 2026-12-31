@@ -117,7 +117,7 @@ cat > "$TMP/functions.sh" <<'EOF'
 set -euo pipefail
 HARDEN=/usr/libexec/monknux/monknux-harden
 etc() { sudo find /etc -type f -printf '%p %m %U %G ' -exec sha256sum {} \; | sort; }
-kernel() { sudo sysctl -a 2>/dev/null | grep -E '^(kernel\.(kptr|sysrq|perf_event_paranoid)|net\.core\.bpf_jit|net\.ipv4\.conf\..*\.secure_redirects|fs\.(protected|suid))' | sort; }
+kernel() { { sudo sysctl -a 2>/dev/null; sudo sshd -T; } | grep -E '^(permitrootlogin|maxauthtries|loglevel|allowagent|kernel\.(kptr|sysrq|perf_event_paranoid)|net\.core\.bpf_jit|net\.ipv4\.conf\..*\.secure_redirects|fs\.(protected|suid))' | sort; }
 same() { diff "$1" "$2" || { echo "$3"; exit 1; }; }
 EOF
 
@@ -138,7 +138,14 @@ is_original() {
 EOF
 
 guest_test "apply, undo, and the timer failed" <<'EOF'
+# As a provider would do. Without our settings, this one is used
+printf 'PermitRootLogin yes\nMaxAuthTries 6\n' | sudo tee /etc/ssh/sshd_config.d/50-test.conf > /dev/null
 etc > ~/etc.before; kernel > ~/kernel.before
+mv ~/.ssh/authorized_keys ~/.ssh/away
+code=0; sudo "$HARDEN" apply reinforced --yes || code=$?
+mv ~/.ssh/away ~/.ssh/authorized_keys
+[ "$code" = 1 ] || { echo "applied without another administrator"; exit 1; }
+is_original "an apply without another administrator"
 sudo "$HARDEN" plan reinforced
 is_original plan
 if sudo "$HARDEN" apply reinforced < /dev/null; then echo "applied without an answer"; exit 1; fi
@@ -176,14 +183,25 @@ EOF
 guest_test "a new connection could not confirm" <<'EOF'
 sudo "$HARDEN" confirm
 sudo "$HARDEN" status
+sudo sshd -T > /tmp/sshd.now
+grep -qx 'permitrootlogin no' /tmp/sshd.now
+grep -qx 'maxauthtries 3' /tmp/sshd.now
+sudo grep -qx 'Defaults use_pty' /etc/sudoers.d/10-monknux-harden
 sudo "$HARDEN" apply reinforced --yes | grep -q '^Nothing to change' || { echo "the second apply changed something"; exit 1; }
 EOF
 
+# The running service, and not only the files. The same key would open root otherwise
+guest 'sudo install -d -m 700 /root/.ssh && sudo cp ~/.ssh/authorized_keys /root/.ssh/authorized_keys'
+root_login() { ssh "${OPTIONS[@]}" -p "$PORT" root@127.0.0.1 true 2>/dev/null; }
+if root_login; then fail "root can still log in"; fi
+
 restart
+if root_login; then fail "root can log in after a restart"; fi
 guest_test "the level did not survive a restart" <<'EOF'
 systemctl is-system-running --wait > /dev/null || true
 sudo "$HARDEN" status
 sudo "$HARDEN" undo
 kernel > /tmp/kernel.now; same ~/kernel.before /tmp/kernel.now "undo after a restart left kernel settings changed"
 EOF
+root_login || fail "undo did not give root its login back"
 echo "OK: $NAME apply, confirm, undo, timer, and restart"
