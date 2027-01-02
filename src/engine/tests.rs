@@ -149,9 +149,70 @@ fn host_of(folder: &Folder) -> Host {
             ("sudo", _) => Ok("    (ALL) NOPASSWD: ALL\n".to_string()),
             ("id", _) => Ok("ana sudo\n".to_string()),
             ("systemctl", ["is-active", _]) => Ok("active".to_string()),
+            ("systemctl", ["is-enabled", _]) => Ok(if root.join("timer").exists() {
+                "enabled".to_string()
+            } else {
+                "disabled".to_string()
+            }),
+            ("systemctl", ["--quiet", "enable", ..]) => {
+                fs::write(root.join("timer"), "").map_err(|e| e.to_string())?;
+                Ok(String::new())
+            }
+            ("systemctl", ["--quiet", "disable", ..]) => {
+                let _ = fs::remove_file(root.join("timer"));
+                Ok(String::new())
+            }
+            ("auditctl", ["-s"]) => Ok(fs::read_to_string(root.join("audit-status")).unwrap()),
+            ("auditctl", ["-l"]) => {
+                Ok(fs::read_to_string(root.join("etc/audit/audit.rules")).unwrap())
+            }
+            ("augenrules", ["--check"]) => Ok(if audit_rules(&root).0 == audit_rules(&root).1 {
+                "No change".to_string()
+            } else {
+                "Rules have changed and should be updated".to_string()
+            }),
+            ("augenrules", ["--load"]) => {
+                let (wanted, current) = audit_rules(&root);
+                if wanted != current {
+                    fs::write(root.join("etc/audit/audit.rules.prev"), current).unwrap();
+                    fs::write(root.join("etc/audit/audit.rules"), &wanted).unwrap();
+                }
+                if wanted.contains("broken") {
+                    return Err("There was an error".to_string());
+                }
+                Ok(String::new())
+            }
             _ => Ok(String::new()),
         }
     }))
+}
+
+/// What `augenrules` would write, and what is there.
+fn audit_rules(root: &Path) -> (String, String) {
+    let mut files: Vec<PathBuf> = fs::read_dir(root.join("etc/audit/rules.d"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let texts = files.iter().map(|f| fs::read_to_string(f).unwrap());
+    let current = fs::read_to_string(root.join("etc/audit/audit.rules")).unwrap();
+    (texts.collect(), current)
+}
+
+const AUDITD: &str = "# mine\nmax_log_file = 8\nnum_logs = 5\nmax_log_file_action = ROTATE\n";
+
+/// Adds auditd and AIDE.
+fn server_with_audit() -> Folder {
+    let folder = server();
+    folder.write("audit-status", "enabled 1\nfailure 1\n", 0o644);
+    folder.write("usr/sbin/auditctl", "", 0o755);
+    folder.write("usr/bin/aide", "", 0o755);
+    folder.write("etc/monknux/version", "0.5.1\n", 0o644);
+    folder.write("etc/passwd", "", 0o644);
+    folder.write("etc/audit/auditd.conf", AUDITD, 0o640);
+    folder.write("etc/audit/rules.d/audit.rules", "-D\n", 0o640);
+    folder.write("etc/audit/audit.rules", "-D\n", 0o640);
+    folder
 }
 
 fn reloads(folder: &Folder) -> usize {
@@ -225,7 +286,7 @@ fn is_as_applied(folder: &Folder) -> bool {
 fn rules_exist() {
     let catalog = crate::catalog::load().unwrap();
     let plan = Plan::new(&host_of(&server_with_ssh())).unwrap();
-    assert_eq!(plan.items().count(), SETTINGS.len() + 6);
+    assert_eq!(plan.items().count(), SETTINGS.len() + 8);
     for item in plan.items() {
         assert!(
             catalog.rules.iter().any(|r| r.id == item.rule),
@@ -686,4 +747,176 @@ fn status_notices_another_command() {
     assert!(generation::is_busy(&host).unwrap());
     let output = serde_json::to_value(doctor::checks(&host, true)).unwrap();
     assert_eq!(output["checks"][0]["status"], "warn");
+}
+
+#[test]
+fn auditing_and_file_checks_are_applied_and_undone() {
+    let folder = server_with_audit();
+    let before = snapshot(&folder);
+    let text = Plan::new(&host_of(&folder))
+        .unwrap()
+        .to_text(false)
+        .unwrap();
+    assert!(
+        text.contains("CHANGE   Audit logs: up to 40 MB -> up to 256 MB\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CHANGE   Daily file check: off -> on\n"),
+        "{text}"
+    );
+    assert_eq!(snapshot(&folder), before);
+
+    apply_now(&folder).unwrap();
+    let read = |path: &str| fs::read_to_string(folder.0.join(path)).unwrap();
+    assert_eq!(read("etc/audit/auditd.conf"), AUDITD.replace("= 5", "= 32"));
+    assert!(read("etc/audit/audit.rules").contains("-F path=/etc/passwd "));
+    let calls = read("calls");
+    assert!(calls.contains("auditctl --signal reload\n"));
+    assert!(calls.contains("systemctl --no-block start monknux-harden-files.service\n"));
+    assert!(is_as_applied(&folder));
+    assert!(!Plan::new(&host_of(&folder)).unwrap().has_changes());
+    // The other settings of auditd are not ours
+    folder.write(
+        "etc/audit/auditd.conf",
+        &read("etc/audit/auditd.conf").replace("mine", "x"),
+        0o640,
+    );
+    assert!(is_as_applied(&folder));
+    let error = undo_now(&folder, false).unwrap_err().to_string();
+    assert!(error.contains("auditd.conf was changed"), "{error}");
+
+    folder.write("var/lib/monknux/harden/files/aide.db", "", 0o600);
+    assert!(undo_now(&folder, true).unwrap());
+    assert_eq!(snapshot(&folder), before);
+    assert!(!folder.0.join("timer").exists());
+    assert!(!folder.0.join("var/lib/monknux/harden/files").exists());
+}
+
+#[test]
+fn undoing_a_later_change_keeps_the_file_check() {
+    let folder = server_with_audit();
+    apply_now(&folder).unwrap();
+    folder.write("var/lib/monknux/harden/files/aide.db", "", 0o600);
+    folder.write("proc/sys/kernel/sysrq", "1", 0o644);
+    apply_now(&folder).unwrap();
+    assert!(undo_now(&folder, false).unwrap());
+    assert!(folder.0.join("timer").exists());
+    assert!(
+        folder
+            .0
+            .join("var/lib/monknux/harden/files/aide.db")
+            .exists()
+    );
+    assert!(
+        fs::read_to_string(folder.0.join("etc/audit/audit.rules"))
+            .unwrap()
+            .contains("monknux-")
+    );
+}
+
+#[test]
+fn packages_installed_after_the_last_apply_are_not_a_difference() {
+    let folder = server();
+    apply_now(&folder).unwrap();
+    let later = server_with_audit();
+    for path in [
+        "audit-status",
+        "usr",
+        "etc/audit",
+        "etc/monknux",
+        "etc/passwd",
+    ] {
+        fs::rename(later.0.join(path), folder.0.join(path)).unwrap();
+    }
+    assert!(is_as_applied(&folder));
+    assert!(Plan::new(&host_of(&folder)).unwrap().has_changes());
+    // Once applied, it has to stay
+    apply_now(&folder).unwrap();
+    fs::remove_file(folder.0.join("usr/bin/aide")).unwrap();
+    assert!(!is_as_applied(&folder));
+}
+
+#[test]
+fn audit_rules_that_cannot_be_put_back_are_left_alone() {
+    for (path, text, why) in [
+        ("audit-status", "enabled 2\n", "locked"),
+        (
+            "etc/audit/audit.rules",
+            "-D\n-w /etc/mine -p wa\n",
+            "move your rules",
+        ),
+    ] {
+        let folder = server_with_audit();
+        folder.write(path, text, 0o640);
+        let rules = fs::read_to_string(folder.0.join("etc/audit/audit.rules")).unwrap();
+        let plan = Plan::new(&host_of(&folder))
+            .unwrap()
+            .to_text(false)
+            .unwrap();
+        assert!(plan.contains(why), "{plan}");
+        apply_now(&folder).unwrap();
+        assert!(is_as_applied(&folder));
+        let after = fs::read_to_string(folder.0.join("etc/audit/audit.rules")).unwrap();
+        assert_eq!(after, rules);
+    }
+}
+
+#[test]
+fn broken_audit_rules_of_others_do_not_stop_the_way_back() {
+    let folder = server_with_audit();
+    folder.write("etc/audit/rules.d/audit.rules", "-D\n-w broken\n", 0o640);
+    folder.write("etc/audit/audit.rules", "-D\n-w broken\n", 0o640);
+    let before = snapshot(&folder);
+    let error = format!("{:#}", apply_now(&folder).unwrap_err());
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert_eq!(snapshot(&folder), before);
+}
+
+#[test]
+fn doctor_shows_the_file_check() {
+    let folder = server_with_audit();
+    let files_of = |host: &Host| {
+        doctor_of(host)
+            .into_iter()
+            .find(|(id, _)| id == "files")
+            .map(|(_, s)| s)
+    };
+    assert_eq!(files_of(&host_of(&folder)), None);
+    apply_now(&folder).unwrap();
+    let host = host_of(&folder);
+    assert_eq!(files_of(&host).as_deref(), Some("warn"));
+    let now = files::now();
+    for (time, error, changes, expected) in [
+        (now, "null", "", "ok"),
+        (now - 4 * 86400, "null", "", "warn"),
+        (now, "null", r#"{"path": "/etc/x", "what": "new"}"#, "warn"),
+        (now, r#""x""#, "", "fail"),
+    ] {
+        let text = format!(
+            r#"{{"time": {time}, "error": {error}, "explained": 0, "changes": [{changes}]}}"#
+        );
+        folder.write("var/lib/monknux/harden/files/last.json", &text, 0o600);
+        assert_eq!(files_of(&host).as_deref(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn undo_works_after_auditd_is_purged() {
+    let folder = server_with_audit();
+    apply_now(&folder).unwrap();
+    // dpkg keeps the folders that still have files of others
+    for path in [
+        "usr/sbin/auditctl",
+        "etc/audit/auditd.conf",
+        "etc/audit/audit.rules",
+        "etc/audit/rules.d/audit.rules",
+    ] {
+        fs::remove_file(folder.0.join(path)).unwrap();
+    }
+    assert!(!is_as_applied(&folder));
+    assert!(undo_now(&folder, false).unwrap());
+    assert!(!folder.0.join("etc/audit/auditd.conf").exists());
+    assert!(!folder.0.join(&audit::FILE[1..]).exists());
+    assert!(is_as_applied(&folder));
 }

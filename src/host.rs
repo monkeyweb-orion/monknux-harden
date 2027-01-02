@@ -1,4 +1,4 @@
-//! Read-only access to the server. Only `sysctl`, `generation`, and `confirm` change it.
+//! Access to the server. The only modules that change it are the ones behind `apply` and `undo`.
 
 use std::cell::OnceCell;
 use std::fs;
@@ -74,13 +74,18 @@ impl Host {
 
     /// Standard output of a command that succeeded.
     pub fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        self.run_up_to(program, args, 0)
+    }
+
+    /// Same as `run`, for programs that use exit codes up to `max` for results.
+    pub fn run_up_to(&self, program: &str, args: &[&str], max: i32) -> Result<String, String> {
         if let Some(programs) = &self.programs {
             return programs(program, args);
         }
         let out = command(program, args)
             .output()
             .map_err(|e| format!("cannot run {program}: {e}"))?;
-        if out.status.success() {
+        if out.status.code().is_some_and(|code| code <= max) {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);

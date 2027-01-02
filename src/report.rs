@@ -22,7 +22,14 @@ const PARTIAL: &[(&str, &str)] = &[
     ("R12", "Left out: forwarding and strict source checks, which containers and WireGuard depend on, and other ARP and TCP options."),
     ("R14", "Left out: hiding the processes of other accounts in /proc."),
     ("R39", "Left out: noexec and requiretty, which break automation, and umask, ignore_dot, and env_reset."),
+    ("R73", "Left out: rules that produce a lot of records, as every file that is opened, deleted, or changes owner."),
+    ("R76", "Programs, libraries, settings, and the kernel are checked. Left out: the boot files that each update writes again, and your data."),
     ("R79", "Only SSH is checked. Other services depend on what you run."),
+    ("UBTU-24-100120", "The check has its own daily timer, instead of the script of the aide-common package."),
+    ("UBTU-24-100130", "Changes appear in monknuxctl doctor. Nobody receives a message."),
+    ("UBTU-24-500010", "Uses of sudo are recorded by auditd and the journal. There is no /var/log/sudo.log."),
+    ("UBTU-24-901300", "The adm group can read them, as it reads the other logs in Debian."),
+    ("UBTU-24-901350", "They belong to the adm group, as other logs in Debian."),
 ];
 
 fn left_out(id: &str) -> Option<&'static str> {
@@ -280,6 +287,8 @@ const GROUPS: &[(&str, &str)] = &[
     ("MNX-SUD-", "sudo"),
     ("MNX-FIL-", "Files"),
     ("MNX-LOG-", "Logs"),
+    ("MNX-AUD-", "Auditing"),
+    ("MNX-INT-", "File integrity"),
     ("MNX-SYS-", "Clock, mail, disk, and network"),
 ];
 

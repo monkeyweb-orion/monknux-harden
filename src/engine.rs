@@ -8,7 +8,7 @@ use crate::generation::{self, Content, Generation, SavedFile, Store};
 use crate::host::Host;
 use crate::item::{Item, State};
 use crate::sysctl::{self, SETTINGS, Value};
-use crate::{admin, ssh, sudo, term};
+use crate::{admin, audit, files, ssh, sudo, term};
 
 /// Left by `monknuxctl fw ... --confirm` until the change is confirmed or undone.
 const FIREWALL_PENDING: &str = "/var/lib/monknux/fw-confirm/pending.json";
@@ -18,8 +18,17 @@ const HEADER: &str = "\
 # To go back: sudo /usr/libexec/monknux/monknux-harden undo
 ";
 
-/// Every file that this program may write.
-pub const FILES: [&str; 3] = [sysctl::FILE, ssh::FILE, sudo::FILE];
+/// Every file that only this program writes.
+pub const FILES: [&str; 5] = [
+    sysctl::FILE,
+    ssh::FILE,
+    sudo::FILE,
+    audit::FILE,
+    files::FILE,
+];
+
+pub const AUDITING: &str = "Auditing";
+pub const INTEGRITY: &str = "File integrity";
 
 type Groups = Vec<(&'static str, Vec<Item>)>;
 
@@ -71,6 +80,8 @@ pub fn read_items(host: &Host) -> (Groups, Vec<Value>, String) {
         ("Kernel settings", kernel_items),
         ("SSH", ssh::items(host)),
         ("sudo", vec![sudo::item(host)]),
+        (AUDITING, audit::items(host)),
+        (INTEGRITY, vec![files::item(host)]),
     ];
     (groups, kernel, kernel_lines)
 }
@@ -90,6 +101,20 @@ impl Plan {
             }
             if sudo::is_installed(host) {
                 files.push(PlannedFile::new(host, sudo::FILE, sudo::LINES, 0o440)?);
+            }
+            if audit::is_ready(host) {
+                let lines = audit::lines(host);
+                files.push(PlannedFile::new(host, audit::FILE, &lines, 0o640)?);
+                let current = generation::read_file(&host.path(audit::CONFIG))?
+                    .with_context(|| format!("{} does not exist", audit::CONFIG))?;
+                files.push(PlannedFile {
+                    path: audit::CONFIG,
+                    wanted: audit::config(&current)?,
+                    current: Some(current),
+                });
+            }
+            if files::is_installed(host) {
+                files.push(PlannedFile::new(host, files::FILE, files::LINES, 0o644)?);
             }
         }
         let admin = ssh::closes_root(ssh_items).then(|| admin::find(host));
@@ -137,8 +162,8 @@ impl Plan {
         let mut out = String::new();
         writeln!(
             out,
-            "Reinforced level. This version covers kernel settings, SSH, and sudo: passwords,\n\
-             auditing, and file integrity come later."
+            "Reinforced level. This version covers kernel settings, SSH, sudo, auditing, and file\n\
+             integrity: passwords come later."
         )?;
         for (heading, items) in &self.groups {
             writeln!(out, "\n{}", term::paint(color, term::BOLD, heading))?;
@@ -259,13 +284,24 @@ fn write_all(host: &Host, saved: &Generation) -> Result<()> {
         ssh::verify(host)?;
         ssh::reload(host)?;
     }
+    if saved.has(audit::FILE) {
+        audit::load(host)?;
+        audit::verify(host)?;
+    }
+    if saved.has(files::FILE) {
+        files::turn_on(host)?;
+    }
     Ok(())
 }
 
 /// Tries every step, even if one fails. The saved generation is only removed when all worked.
 fn restore(host: &Host, store: &Store, number: u32, saved: &Generation) -> Result<()> {
     let mut errors = Vec::new();
-    for file in &saved.files {
+    for file in saved
+        .files
+        .iter()
+        .filter(|f| !audit::is_gone(host, &f.path))
+    {
         let path = host.path(&file.path);
         let result = match &file.before {
             Some(content) => generation::write_file(&path, content),
@@ -277,6 +313,13 @@ fn restore(host: &Host, store: &Store, number: u32, saved: &Generation) -> Resul
         errors.extend(ssh::reload(host).err());
     }
     errors.extend(sysctl::restore(host, &saved.sysctl).err());
+    if saved.has(audit::FILE) {
+        errors.extend(audit::restore(host).err());
+    }
+    // Stays on if an earlier change had already turned it on
+    if saved.has(files::FILE) && !host.path(files::FILE).exists() {
+        errors.extend(files::turn_off(host).err());
+    }
     if !errors.is_empty() {
         let errors: Vec<String> = errors.iter().map(|e| format!("{e:#}")).collect();
         bail!("{}", errors.join("; "));
@@ -302,6 +345,8 @@ pub fn confirm(host: &Host, _store: &Store, watchdog: &impl Watchdog) -> Result<
     watchdog
         .stop()
         .context("the change was confirmed, but the timer was not removed")?;
+    files::start_first_check(host)
+        .context("the change was confirmed, but the first file check did not start")?;
     Ok(true)
 }
 
@@ -347,7 +392,11 @@ pub fn undo(host: &Host, store: &Store, watchdog: &impl Watchdog, force: bool) -
         return Ok(false);
     };
     if !force {
-        for file in &saved.files {
+        for file in saved
+            .files
+            .iter()
+            .filter(|f| !audit::is_gone(host, &f.path))
+        {
             let current = generation::read_file(&host.path(&file.path))?;
             // Equal to `before` if an earlier apply or undo stopped halfway
             if current.as_ref() != Some(&file.after) && current != file.before {

@@ -1,9 +1,11 @@
 mod admin;
+mod audit;
 mod catalog;
 mod checks;
 mod confirm;
 mod doctor;
 mod engine;
+mod files;
 mod generation;
 mod host;
 mod item;
@@ -30,7 +32,7 @@ const PROGRAM: &str = "sudo /usr/libexec/monknux/monknux-harden";
 
 /// Check a Monknux OS server against rules from ANSSI BP-028 and the Ubuntu 24.04 STIG.
 ///
-/// Only `apply` and `undo` change the server.
+/// Only `apply`, `confirm`, and `undo` change the server.
 #[derive(Parser)]
 #[command(name = "monknux-harden", version)]
 struct Cli {
@@ -87,6 +89,16 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Show the files that changed and that no update explains
+    ///
+    /// The daily check is part of the reinforced level if aide is installed.
+    ///
+    /// Exit status: 0 if there is nothing to review, 1 on error, 2 on wrong usage, 3 if there are
+    /// changes to review.
+    Files {
+        #[command(subcommand)]
+        action: Option<FilesAction>,
+    },
     /// Used by `monknuxctl doctor`: prints its checks as JSON
     #[command(hide = true)]
     DoctorChecks,
@@ -98,9 +110,21 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum FilesAction {
+    /// Check the files now
+    Check,
+    /// Accept the changes found by the last check
+    Accept {
+        /// Do not ask before accepting
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Level {
-    /// For most servers. This version covers kernel settings, SSH, and sudo
+    /// For most servers. Covers kernel settings, SSH, sudo, auditing, and file integrity
     #[value(alias = "reforcado")]
     Reinforced,
 }
@@ -223,6 +247,34 @@ fn run() -> Result<ExitCode> {
             print(&(serde_json::to_string_pretty(&output)? + "\n"))?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Files { action } => {
+            require_root(&host)?;
+            if let Some(FilesAction::Check) = action {
+                files::check(&host)?;
+            }
+            let Some(last) = files::last(&host)? else {
+                bail!("no file check has finished yet: see `{PROGRAM} status`");
+            };
+            print(&last.to_text(files::now()))?;
+            if let Some(FilesAction::Accept { yes }) = action {
+                if last.changes.is_empty() {
+                    print("Nothing to accept.\n")?;
+                } else if !yes && !ask("\nAccept these changes? [y/N] ")? {
+                    print("Nothing was accepted.\n")?;
+                    return Ok(ExitCode::FAILURE);
+                } else {
+                    files::accept(&host, &last)?;
+                    print("Accepted: the next checks compare with the files as they are now.\n")?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !last.changes.is_empty() {
+                print(&format!(
+                    "\nIf you know these changes, accept them:\n  {PROGRAM} files accept\n"
+                ))?;
+            }
+            Ok(exit_code(last.is_ok()))
+        }
         Command::Undo { force } => {
             require_root(&host)?;
             let store = generation::Store::open(&host)?;
@@ -257,7 +309,7 @@ fn require_root(host: &host::Host) -> Result<()> {
 
 fn ask(question: &str) -> Result<bool> {
     if !io::stdin().is_terminal() {
-        bail!("there is no terminal to confirm the changes: use --yes to apply them");
+        bail!("there is no terminal to answer: use --yes");
     }
     print(question)?;
     io::stdout().flush()?;
