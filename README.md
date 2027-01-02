@@ -136,7 +136,7 @@ The other rules of the Reinforced level, and the Maximum level, come later.
 cargo test
 packaging/build-deb.sh amd64        # or arm64; the package goes to dist/
 docker run --rm -v "$PWD:/src:ro" debian:trixie-slim bash -c '/src/packaging/test-deb.sh /src/dist/*_amd64.deb'
-tests/test-image.sh IMAGE.qcow2 dist/monknux-harden_0.2.0_amd64.deb   # needs KVM
+tests/test-image.sh IMAGE.qcow2 dist/monknux-harden_0.3.0_amd64.deb   # needs KVM
 ```
 
 The rules and decisions are in [data/rules.json](data/rules.json), and the checks are in [src/checks.rs](src/checks.rs).

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2027-01-01
 
 - The reinforced level includes auditing if `auditd` is installed: rules based on the STIG, and up to 256 MB of logs.
 - It also includes a daily file check if `aide` is installed. Files that are as their Debian package installs them need no review, so updates do not cause warnings.
