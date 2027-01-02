@@ -5,7 +5,7 @@ Documentation=https://github.com/monkeyweb-orion/monknux-harden
 DefaultDependencies=no
 RequiresMountsFor=/var/lib/monknux /etc /usr
 After=systemd-remount-fs.service
-Before=systemd-sysctl.service ssh.service ssh.socket sysinit.target shutdown.target
+Before=systemd-sysctl.service audit-rules.service auditd.service ssh.service ssh.socket sysinit.target shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/var/lib/monknux/harden/pending.json
 

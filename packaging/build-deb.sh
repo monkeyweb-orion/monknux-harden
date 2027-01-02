@@ -27,8 +27,8 @@ DOC="$STAGE/usr/share/doc/$PKG"
 install -d "$DOC" "$STAGE/DEBIAN"
 install -Dm755 "$BIN" "$STAGE/usr/libexec/monknux/$PKG"
 install -Dm755 packaging/doctor.d/harden "$STAGE/usr/libexec/monknux/doctor.d/harden"
-install -Dm644 packaging/systemd/monknux-harden-rollback.service \
-    "$STAGE/usr/lib/systemd/system/monknux-harden-rollback.service"
+install -d "$STAGE/usr/lib/systemd/system"
+install -m644 packaging/systemd/* "$STAGE/usr/lib/systemd/system/"
 install -m644 LICENSE "$DOC/copyright"
 install -m644 THIRD-PARTY-LICENSES.md "$DOC/THIRD-PARTY-LICENSES.md"
 gzip -9nc CHANGELOG.md > "$DOC/changelog.gz"
@@ -42,11 +42,13 @@ Architecture: $ARCH
 Maintainer: Fernando Rodrigues <fernando@monkey.eng.br>
 Installed-Size: $(du -k --apparent-size -s "$STAGE/usr" | cut -f1)
 Depends: monknux-base
+Suggests: auditd, aide
 Homepage: https://github.com/monkeyweb-orion/monknux-harden
 Description: rule-by-rule hardening report for Monknux OS
  Checks the server against rules based on ANSSI BP-028 and the Ubuntu 24.04
  STIG, and shows the result of each rule. It can also apply kernel,
- SSH, and sudo settings, and undo them. Installing it does not change any setting.
+ SSH, and sudo settings, audit rules, and a daily file check, and undo them.
+ Installing it does not change any setting.
  .
  This is not a certification, and does not claim STIG or ANSSI compliance.
 EOF

@@ -6,8 +6,13 @@ if [ "$1" = remove ]; then
         echo "monknux-harden: a change is waiting for confirmation. Confirm it or undo it before removing the package." >&2
         exit 1
     fi
+    if [ -e /etc/monknux/harden-aide.conf ] && [ -d /run/systemd/system ]; then
+        systemctl --quiet disable --now monknux-harden-files.timer || true
+        systemctl stop monknux-harden-files.service || true
+        echo "monknux-harden: the daily file check was turned off, because it is part of this package." >&2
+    fi
     if [ -e /etc/sysctl.d/99-monknux-zz-harden.conf ] || [ -e /etc/ssh/sshd_config.d/10-monknux-harden.conf ] \
-        || [ -e /etc/sudoers.d/10-monknux-harden ]; then
+        || [ -e /etc/sudoers.d/10-monknux-harden ] || [ -e /etc/audit/rules.d/50-monknux-harden.rules ]; then
         echo "monknux-harden: the applied settings stay in place. To go back, install the package again and run undo." >&2
     fi
 fi

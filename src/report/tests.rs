@@ -7,7 +7,10 @@ fn sample(source: Option<Source>) -> Report {
     // An empty folder: most checks cannot run, which is enough to test the report itself
     let dir = std::env::temp_dir().join(format!("monknux-harden-empty-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    build(&catalog::load().unwrap(), &Host::new(dir, false), source)
+    // Nor the programs of the computer that runs the tests
+    let host = Host::new(dir, false)
+        .with_programs(std::rc::Rc::new(|_, _| Err("not in this test".to_string())));
+    build(&catalog::load().unwrap(), &host, source)
 }
 
 #[test]

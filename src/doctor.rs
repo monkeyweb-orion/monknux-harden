@@ -6,6 +6,7 @@
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::files;
 use crate::host::Host;
 use crate::status::{Confirmation, Outcome, Status};
 
@@ -37,12 +38,70 @@ pub fn checks(host: &Host, busy: bool) -> Output {
             hint: Some("Try again when it ends."),
         }]
     } else {
-        from_status(Status::read(host))
+        let mut checks = from_status(Status::read(host));
+        checks.extend(file_check(host, files::now()));
+        checks
     };
     Output {
         schema_version: 1,
         checks,
     }
+}
+
+/// Nothing if the daily file check is not part of what was applied, or is not confirmed yet.
+fn file_check(host: &Host, now: u64) -> Option<Check> {
+    if !files::is_on(host) {
+        return None;
+    }
+    const REVIEW: &str = "Run `sudo monknuxctl harden files`.";
+    let (status, message, hint) = if !host.is_root {
+        (
+            "warn",
+            "The result of the daily file check can only be read with root".to_string(),
+            "Run `sudo monknuxctl doctor`.",
+        )
+    } else {
+        match files::last(host) {
+            Err(e) => ("warn", format!("{e:#}"), REVIEW),
+            Ok(None) => (
+                "warn",
+                "The first file check has not finished yet".to_string(),
+                "Run `sudo monknuxctl harden files check` if this does not change.",
+            ),
+            Ok(Some(last)) => {
+                let when = files::ago(now.saturating_sub(last.time));
+                if last.error.is_some() {
+                    ("fail", format!("The file check failed {when}"), REVIEW)
+                } else if !last.changes.is_empty() {
+                    let count = last.changes.len();
+                    (
+                        "warn",
+                        format!("Changed files to review: {count}, found {when}"),
+                        REVIEW,
+                    )
+                } else if last.is_late(now) {
+                    (
+                        "warn",
+                        format!("The last file check was {when}"),
+                        "Run `sudo monknuxctl harden files check`.",
+                    )
+                } else {
+                    return Some(Check {
+                        id: "files",
+                        status: "ok",
+                        message: format!("No changed files to review, checked {when}"),
+                        hint: None,
+                    });
+                }
+            }
+        }
+    };
+    Some(Check {
+        id: "files",
+        status,
+        message,
+        hint: Some(hint),
+    })
 }
 
 fn from_status(status: Result<Status>) -> Vec<Check> {

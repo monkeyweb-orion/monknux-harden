@@ -4,10 +4,11 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::confirm::{self, Pending, Phase};
-use crate::engine::{self, FILES};
+use crate::engine::{self, AUDITING, FILES, INTEGRITY};
 use crate::generation;
 use crate::host::Host;
 use crate::item::State;
+use crate::{audit, files};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -72,6 +73,8 @@ impl Status {
             differences: Vec::new(),
             not_checked: Vec::new(),
         };
+        // Installed after the last apply, or by someone else: not part of what was applied
+        let mut left_out = Vec::new();
         if host.is_root {
             let Some((number, saved)) = generation::last(host)? else {
                 for path in FILES {
@@ -81,9 +84,16 @@ impl Status {
                 }
                 return Ok(status);
             };
+            if !saved.has(audit::FILE) {
+                left_out.push(AUDITING);
+            }
+            if !saved.has(files::FILE) {
+                left_out.push(INTEGRITY);
+            }
             status.applied_by = Some(saved.version);
             status.saved_changes = Some(number);
-            for file in &saved.files {
+            // The other settings of auditd belong to the administrator
+            for file in saved.files.iter().filter(|f| f.path != audit::CONFIG) {
                 let current = generation::read_file(&host.path(&file.path))?;
                 if current.as_ref() != Some(&file.after) {
                     status.differ(
@@ -94,10 +104,18 @@ impl Status {
             }
         } else if !FILES.iter().any(|path| host.path(path).exists()) {
             return Ok(status);
+        } else if !host.path(files::FILE).exists() {
+            left_out.push(INTEGRITY);
         }
         status.level = Some("reinforced");
-        for item in engine::read_items(host).0.iter().flat_map(|(_, i)| i) {
+        let groups = engine::read_items(host).0;
+        let applied = groups.iter().filter(|(name, _)| !left_out.contains(name));
+        for (group, item) in applied.flat_map(|(name, items)| items.iter().map(move |i| (name, i)))
+        {
             match &item.state {
+                State::Missing(why) if host.is_root && [AUDITING, INTEGRITY].contains(group) => {
+                    status.differ(&item.name, why);
+                }
                 State::Missing(_) | State::Keep(_) => {}
                 State::Change { from, to } => {
                     status.differ(&item.name, &format!("is {from}, expected {to}"));
@@ -135,13 +153,10 @@ impl Status {
         let mut out = match (self.level, &self.applied_by) {
             (None, _) if self.differences.is_empty() => "No level applied.\n".to_string(),
             (None, _) => "No level applied by this server, but these files exist:\n".to_string(),
-            (Some(_), Some(version)) => format!(
-                "Reinforced level applied by monknux-harden {version} \
-                 (kernel settings, SSH, and sudo).\n"
-            ),
-            (Some(_), None) => {
-                "Reinforced level applied (kernel settings, SSH, and sudo).\n".to_string()
+            (Some(_), Some(version)) => {
+                format!("Reinforced level applied by monknux-harden {version}.\n")
             }
+            (Some(_), None) => "Reinforced level applied.\n".to_string(),
         };
         if let Some(number) = self.saved_changes {
             out += &format!("Saved changes: {number}\n");

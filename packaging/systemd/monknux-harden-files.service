@@ -1,0 +1,18 @@
+[Unit]
+Description=Look for changed files that no update explains (monknux-harden)
+Documentation=https://github.com/monkeyweb-orion/monknux-harden
+ConditionPathExists=/etc/monknux/harden-aide.conf
+ConditionPathExists=!/var/lib/monknux/harden/pending.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/monknux/monknux-harden files check
+# 3: there are changes to review, which "monknuxctl doctor" shows. SIGTERM: "undo" stopped it
+SuccessExitStatus=3 SIGTERM
+Nice=19
+IOSchedulingClass=idle
+# It reads everything, and only writes its own state
+ProtectSystem=strict
+ReadWritePaths=/var/lib/monknux/harden
+PrivateNetwork=yes
+NoNewPrivileges=yes

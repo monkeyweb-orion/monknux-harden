@@ -166,7 +166,7 @@ fn last_in(dir: &Path) -> Result<Option<(u32, Generation)>> {
     Ok(Some((number, generation)))
 }
 
-fn private_dir(dir: &Path) -> Result<()> {
+pub fn private_dir(dir: &Path) -> Result<()> {
     match DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}

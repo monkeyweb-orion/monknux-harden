@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily check for changed files (monknux-harden)
+Documentation=https://github.com/monkeyweb-orion/monknux-harden
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=4h
+Persistent=true
+
+# Enabled by "apply" and disabled by "undo", not by the package
+[Install]
+WantedBy=timers.target

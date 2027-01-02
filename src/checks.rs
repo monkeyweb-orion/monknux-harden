@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::host::Host;
 use crate::item::{Item, State};
-use crate::{ssh, sudo, sysctl};
+use crate::{audit, files, ssh, sudo, sysctl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -284,6 +284,62 @@ pub const CHECKS: &[Check] = &[
     check!("MNX-LOG-012", "Logs are kept on disk", "reported only", ["R71"],
         |h| info(if h.path("/var/log/journal").is_dir() { "the journal is kept on disk" } else { "the journal is lost on restart" }, vec![])),
 
+    // Auditing
+    check!("MNX-AUD-001", "auditd is installed and running", "auditd installed, service enabled and active",
+        ["R73", "UBTU-24-100400", "UBTU-24-100410"], auditd),
+    check!(root "MNX-AUD-002", "Changes to accounts are recorded", "audit rules for the account files",
+        ["R73", "UBTU-24-200280", "UBTU-24-200290", "UBTU-24-200300", "UBTU-24-200310", "UBTU-24-200320"],
+        |h| audited(h, &["accounts"])),
+    check!(root "MNX-AUD-003", "Changes to sudo are recorded", "audit rules for /etc/sudoers and /etc/sudoers.d",
+        ["R73", "UBTU-24-900510", "UBTU-24-900520"], |h| audited(h, &["sudoers"])),
+    check!(root "MNX-AUD-004", "Changes to scheduled tasks are recorded", "audit rules for the cron folders",
+        ["R73", "UBTU-24-200270"], |h| audited(h, &["cron"])),
+    check!(root "MNX-AUD-005", "Uses of privileged programs are recorded", "audit rules for su, sudo, passwd, mount, and others",
+        ["R73", "UBTU-24-900070", "UBTU-24-900080", "UBTU-24-900090", "UBTU-24-900100", "UBTU-24-900120",
+         "UBTU-24-900170", "UBTU-24-900180", "UBTU-24-900190", "UBTU-24-900200", "UBTU-24-900220",
+         "UBTU-24-900270", "UBTU-24-900280", "UBTU-24-900290", "UBTU-24-900300", "UBTU-24-900310",
+         "UBTU-24-900315", "UBTU-24-900320", "UBTU-24-900330", "UBTU-24-900750"],
+        |h| audited(h, &["programs"])),
+    check!(root "MNX-AUD-006", "Changes to kernel modules are recorded", "audit rules for kmod and its system calls",
+        ["R73", "UBTU-24-900340", "UBTU-24-900350", "UBTU-24-900730", "UBTU-24-900740"],
+        |h| audited(h, &["modules"])),
+    check!(root "MNX-AUD-007", "Programs that gain privileges are recorded", "audit rules for execve as another account",
+        ["R73", "UBTU-24-200580", "UBTU-24-500010"], |h| audited(h, &["privileges"])),
+    check!(root "MNX-AUD-008", "Changes to the journal are recorded", "audit rule for /var/log/journal",
+        ["R73", "UBTU-24-300029"], |h| audited(h, &["journal"])),
+    check!(root "MNX-AUD-009", "Changes to the login records are recorded", "audit rules for wtmp, btmp, lastlog, faillog, and utmp",
+        ["R73", "UBTU-24-900250", "UBTU-24-900260", "UBTU-24-900590", "UBTU-24-900600", "UBTU-24-900610"],
+        |h| audited(h, &["logins"])),
+    check!(root "MNX-AUD-010", "Audit logs have enough space", "256 MB or more before the oldest are deleted",
+        ["UBTU-24-900920"], audit_space),
+    check!(root "MNX-AUD-011", "Audit settings are private", "mode 0640 or stricter, owner and group root",
+        ["UBTU-24-900040", "UBTU-24-900050", "UBTU-24-900060"], |h| {
+            if h.installed(&["auditd"])?.is_empty() { return not_installed("auditd"); }
+            tree(h, &["/etc/audit"], is_file, |m| m.mode() & 0o137 != 0 || m.uid() != 0 || m.gid() != 0)
+        }),
+    check!("MNX-AUD-012", "Audit tools are protected", "mode 0755 or stricter, owner and group root",
+        ["UBTU-24-901230", "UBTU-24-901240", "UBTU-24-901250"], |h| {
+            if h.installed(&["auditd"])?.is_empty() { return not_installed("auditd"); }
+            tree(h, AUDIT_TOOLS, is_file, |m| writable_by_others(m) || m.uid() != 0 || m.gid() != 0)
+        }),
+    check!(root "MNX-AUD-013", "Audit logs are private", "folder 0750, files 0640, or stricter; owner root, group root or adm",
+        ["UBTU-24-901300", "UBTU-24-901310", "UBTU-24-901350", "UBTU-24-901380"], audit_logs),
+
+    // File integrity
+    check!("MNX-INT-001", "AIDE is installed", "aide installed", ["R76", "UBTU-24-100100"],
+        |h| if h.installed(&["aide"])?.is_empty() { not_installed("aide") } else { pass_if(true, "installed") }),
+    check!("MNX-INT-002", "Files are checked every day", "timer of monknux-harden or of aide-common enabled",
+        ["R76", "UBTU-24-100120"], daily_files),
+    check!(root "MNX-INT-003", "The state of the files is recorded", "AIDE database present",
+        ["R76", "UBTU-24-100110"], |h| {
+            let found = [files::DATABASE, "/var/lib/aide/aide.db"].into_iter().find(|p| h.path(p).is_file());
+            pass_if(found.is_some(), found.unwrap_or("not recorded yet"))
+        }),
+    check!(root "MNX-INT-004", "The last file check worked", "finished without errors in the last 3 days",
+        ["UBTU-24-100130"], last_files),
+    check!(root "MNX-INT-005", "The audit tools are checked too", "included in the daily check of monknux-harden",
+        ["UBTU-24-909890"], |h| pass_if(files::is_on(h), if files::is_on(h) { "included" } else { "the daily check is off" })),
+
     // Clock, mail, and disk
     check!("MNX-SYS-001", "The clock uses UTC", "time zone UTC or GMT", ["UBTU-24-901220"], utc_clock),
     check!("MNX-SYS-002", "The mail service only listens locally", "port 25 closed to the network", ["R74"], local_mail),
@@ -296,6 +352,19 @@ pub const CHECKS: &[Check] = &[
 
 const COMMANDS: &[&str] = &["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"];
 const LIBRARIES: &[&str] = &["/usr/lib", "/usr/lib64"];
+const AUDIT_TOOLS: &[&str] = &[
+    "/usr/sbin/auditctl",
+    "/usr/sbin/auditd",
+    "/usr/sbin/augenrules",
+    "/usr/sbin/aureport",
+    "/usr/sbin/ausearch",
+    "/usr/sbin/audisp-af_unix",
+    "/usr/sbin/audisp-filter",
+    "/usr/sbin/audisp-syslog",
+    "/usr/bin/aulast",
+    "/usr/bin/aulastlog",
+    "/usr/bin/ausyscall",
+];
 const JOURNAL: &[&str] = &["/run/log/journal", "/var/log/journal"];
 
 fn now() -> u64 {
@@ -927,6 +996,104 @@ fn group_id(groups: &str, name: &str) -> Option<u32> {
 fn journal_gid(host: &Host) -> Result<u32, String> {
     group_id(&host.read("/etc/group")?, "systemd-journal")
         .ok_or_else(|| "the systemd-journal group does not exist".to_string())
+}
+
+// Auditing and file integrity
+
+fn not_installed(package: &str) -> Found {
+    pass_if(false, format!("{package} is not installed"))
+}
+
+fn auditd(host: &Host) -> Found {
+    if host.installed(&["auditd"])?.is_empty() {
+        return not_installed("auditd");
+    }
+    let enabled = host.systemctl("is-enabled", "auditd.service")?;
+    let active = host.systemctl("is-active", "auditd.service")?;
+    pass_if(
+        enabled == "enabled" && active == "active",
+        format!("service {enabled} and {active}"),
+    )
+}
+
+/// Any loaded rule counts, also the ones of the administrator.
+fn audited(host: &Host, keys: &[&str]) -> Found {
+    if host.installed(&["auditd"])?.is_empty() {
+        return not_installed("auditd");
+    }
+    let (total, missing) = audit::missing_rules(host, keys)?;
+    if total == 0 {
+        return Ok(outcome(Status::NotApplicable, "nothing to record"));
+    }
+    Ok(Outcome {
+        items: missing.clone(),
+        ..pass_if(
+            missing.is_empty(),
+            format!("{} of {total} rules loaded", total - missing.len()),
+        )?
+    })
+}
+
+fn audit_space(host: &Host) -> Found {
+    if host.installed(&["auditd"])?.is_empty() {
+        return not_installed("auditd");
+    }
+    let limit = audit::log_limit(host)?;
+    pass_if(
+        audit::keeps_enough(limit),
+        limit.map_or("auditd does not delete them".to_string(), |megabytes| {
+            format!("up to {megabytes} MB")
+        }),
+    )
+}
+
+fn audit_logs(host: &Host) -> Found {
+    if host.installed(&["auditd"])?.is_empty() {
+        return not_installed("auditd");
+    }
+    let adm = group_id(&host.read("/etc/group")?, "adm");
+    tree(
+        host,
+        &["/var/log/audit"],
+        |_, _| true,
+        |m| {
+            let extra = if m.is_dir() { 0o027 } else { 0o137 };
+            m.mode() & extra != 0 || m.uid() != 0 || !(m.gid() == 0 || Some(m.gid()) == adm)
+        },
+    )
+}
+
+fn daily_files(host: &Host) -> Found {
+    if host.installed(&["aide"])?.is_empty() {
+        return not_installed("aide");
+    }
+    for timer in [files::TIMER, "dailyaidecheck.timer"] {
+        if host.systemctl("is-enabled", timer)? == "enabled" {
+            return pass_if(true, timer);
+        }
+    }
+    pass_if(false, "no timer enabled")
+}
+
+fn last_files(host: &Host) -> Found {
+    if !files::is_on(host) {
+        return pass_if(false, "the daily check of monknux-harden is off");
+    }
+    let Some(last) = files::last(host).map_err(|e| format!("{e:#}"))? else {
+        return Err("the first check has not finished yet".to_string());
+    };
+    let now = now();
+    let when = files::ago(now.saturating_sub(last.time));
+    Ok(Outcome {
+        items: last.changes.iter().map(|c| c.path.clone()).collect(),
+        ..pass_if(
+            last.error.is_none() && !last.is_late(now),
+            match &last.error {
+                Some(error) => format!("failed {when}: {error}"),
+                None => format!("{when}, {} changed files to review", last.changes.len()),
+            },
+        )?
+    })
 }
 
 // Clock, mail, and disk

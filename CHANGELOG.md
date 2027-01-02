@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+- The reinforced level includes auditing if `auditd` is installed: rules based on the STIG, and up to 256 MB of logs.
+- It also includes a daily file check if `aide` is installed. Files that are as their Debian package installs them need no review, so updates do not cause warnings.
+- `files` shows the changed files, `files check` checks them now, and `files accept` accepts them.
+- `monknuxctl doctor` shows the result of the file check as `harden.files`.
+- The report has 18 new checks. A server without `auditd` and AIDE now gets more failed rules than with 0.2.0.
+- Nothing changes in a server that already uses the level until `apply` runs again.
+
 ## [0.2.0] - 2026-12-31
 
 - `plan`, `apply`, `status`, and `undo` for the kernel, SSH, and `sudo` settings of the reinforced level. The previous state is saved before each change.
